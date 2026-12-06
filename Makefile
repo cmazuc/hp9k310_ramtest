@@ -3,8 +3,14 @@ LD      = m68k-linux-gnu-ld
 OBJDUMP = m68k-linux-gnu-objdump
 PYTHON  = python3
 
+NM      = m68k-linux-gnu-nm
+OBJCOPY = m68k-linux-gnu-objcopy
+
 LOAD    = 0xFFF80000
+RAMTOP  = 0xFFFFF000
 SRC     = ramtest.s
+SIZEELF = ramtest.size.elf
+ELF     = ramtest.elf
 OBJ     = ramtest.o
 BIN     = ramtest.bin
 IMAGE   = SYS_RTEST
@@ -17,9 +23,20 @@ all: $(IMAGE)
 $(OBJ): $(SRC)
 	$(AS) -m68010 $< -o $@
 
-# code has absolute refs (vector table) so it must be linked at the load address
+# The boot ROM loads the image at LOAD; it copies itself up to where it is linked:
+# as high as fits below RAMTOP (code, variables and stack, from STACK_TOP when
+# linked at 0), 16-byte aligned.
 $(BIN): $(OBJ)
-	$(LD) -Ttext=$(LOAD) -e _start --oformat=binary $< -o $@
+	$(LD) -Ttext=0 -e _start $< -o $(SIZEELF)
+	@top=$$($(NM) $(SIZEELF) | awk '$$3 == "STACK_TOP" { print $$1 }'); \
+	base=$$(printf '0x%X' $$(( ($(RAMTOP) - 0x$$top) & ~15 ))); \
+	$(LD) -Ttext=$$base -e _start $< -o $(ELF); \
+	start=$$($(NM) $(ELF) | awk '$$3 == "_start" { print $$1 }'); \
+	end=$$($(NM) $(ELF) | awk '$$3 == "STACK_TOP" { print $$1 }'); \
+	echo "$(BIN): runs at $$start-$$end"; \
+	if [ $$(( 0x$$start != $$base || 0x$$end > $(RAMTOP) )) = 1 ]; then \
+		echo "$(BIN): not placed at $$base below $(RAMTOP)"; exit 1; fi; \
+	$(OBJCOPY) -O binary $(ELF) $@
 
 $(IMAGE): $(BIN) make_lif.py
 	$(PYTHON) make_lif.py $(BIN) $(IMAGE) $(LOAD)
@@ -34,4 +51,4 @@ $(BOOTDIR)/$(IMAGE): $(IMAGE)
 	sudo install -D -m 644 $< $@
 
 clean:
-	rm -f $(OBJ) $(BIN) $(IMAGE)
+	rm -f $(OBJ) $(SIZEELF) $(ELF) $(BIN) $(IMAGE)

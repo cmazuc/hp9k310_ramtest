@@ -1,3 +1,5 @@
 SYS_RTEST
 ramtest.o
 ramtest.bin
+ramtest.elf
+ramtest.size.elf
