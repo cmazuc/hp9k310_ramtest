@@ -17,17 +17,21 @@
 | serial line switches to full mode and restarts from test 0 (errors are kept).
 |
 | RAM tested: from the lowest free RAM up to the image, and from the end of the
-| image to 0xFFFFF000.  The image itself (code, variables, stack) is not tested.
+| image to 0xFFFFF000.  The image (code, then variables and stack right after
+| it, sized from the code) is not tested; the start-up report shows its range.
 |
 | Output goes to the screen (system print routine at 0x150) and to a 98626/98644
 | serial card at 9600 8N1 if there is one.  The keyboard Reset key (a level 7
 | NMI) or a space on the serial line reboots through the reset vector.
 |
 | LEDs, until the first error: progress, (address - lowest tested address) scaled
-| to 8 bits.  On every error the test stops and shows the failing address on
-| the LEDs, one byte per second: bits 7-0, then 15-8, then 23-16 (the 68010 has
-| a 24-bit address bus), then 1 s dark, and carries on.  After the first error
-| the LEDs stay dark apart from these.
+| to 8 bits.  An address is shown one byte per second: bits 7-0, then 15-8, then
+| 23-16 (the 68010 has a 24-bit address bus), then 1 s dark.  When an address
+| fails for the first time the test stops while it is shown, then carries on.
+| After the first error the LEDs keep showing the failed addresses in turn, in
+| the order found (the first MAXFAIL distinct ones), while the test runs.
+| Seconds are timed by timer 3 of the 6840 timer chip, which is left counting
+| with its interrupt off.
 
         .text
         .globl  _start
@@ -50,12 +54,17 @@
         .equ    INT_HPIBST,  0x00478005     | bit 2 = keyboard raised the NMI
         .equ    DMA_DISARM0, 0x00500000     | 98620 DMA; the B decodes A15, so +0x8000 faults
         .equ    DIO_BASE,    0x00600000     | select code n at DIO_BASE + n * 0x10000
+        .equ    PTM_CR13,    0x005F8001     | 6840 timer: CR3, or CR1 if CR2 bit 0 is set
+        .equ    PTM_CR2,     0x005F8003     | CR2 (write), status (read)
+        .equ    PTM_T3M,     0x005F800D     | timer 3 count MSB; reading it latches the LSB
+        .equ    PTM_T3L,     0x005F800F     | timer 3 count LSB
 
 | ---- memory layout ----
         .equ    RAM_TOP,     0xFFFFF000     | top of tested RAM (system variables above)
         .equ    IMG_BASE,    0xFFF80000
-        .equ    IMG_END,     0xFFF84000
-        .equ    STACK_TOP,   0xFFF84000
+        .equ    STACK_SIZE,  0x800
+        .equ    STACK_TOP,   code_end+VARS_SIZE+STACK_SIZE
+        .equ    IMG_END,     code_end+VARS_SIZE+STACK_SIZE | code, variables, stack: not tested
         .equ    FALLBACK_LOW,0xFFE00000     | used if the lowest-free-RAM value looks invalid
         .equ    NSEG,        2              | RAM segments (below and above the image)
 
@@ -69,9 +78,12 @@
         .equ    HAM_COUNT,   10000          | hammer: reads of each pair
         .equ    QUICK_N,     2              | tests run in quick mode
         .equ    KEY_F,       0x73           | keyboard keycode of the F key
+        .equ    MAXFAIL,     16             | failed addresses kept for the LEDs
+        .equ    NOTM_CALLS,  150            | LED polls per second if there is no timer
 
 | ---- variables (inside the image, never tested; code must stay below VARS) ----
-        .equ    VARS,        0xFFF83000
+        .equ    VARS,        code_end       | right after the code
+        .equ    VARS_SIZE,   0x200
         .equ    PROBE_SP,    VARS+0x00      | long: SP to unwind to if a probe faults
         .equ    SEG_S,       VARS+0x04      | long: current segment start
         .equ    SEG_E,       VARS+0x08      | long: current segment end
@@ -114,6 +126,13 @@
         .equ    SPURIOUS,    VARS+0x84      | long: interrupts at the serial level it didn't raise
         .equ    RXBUF,       VARS+0x88      | 16 bytes
         .equ    RXMASK,      15
+        .equ    TM_LAST,     VARS+0x98      | word: timer count at the last LED poll
+        .equ    FL_PH,       VARS+0x9A      | byte: LED phase 0..2 = address byte, 3 = dark
+        .equ    FL_IDX,      VARS+0x9B      | byte: failed address being shown
+        .equ    TM_ACC,      VARS+0x9C      | long: timer counts since the phase started
+        .equ    TM_PS,       VARS+0xA0      | long: timer counts per second (0 = no timer)
+        .equ    FAILN,       VARS+0xA4      | byte: entries in FAILTAB
+        .equ    FAILTAB,     VARS+0xA8      | MAXFAIL longs: distinct failed addresses
         .equ    BUF,         VARS+0x100     | 128-byte text buffer
         .equ    BUF2,        VARS+0x180     | 128-byte text buffer
 
@@ -189,7 +208,7 @@ init:
         move.w  #0x2700,%sr
         lea     STACK_TOP,%sp
         lea     VARS,%a0                    | clear variables and buffers
-        move.w  #0x200/4-1,%d0
+        move.w  #VARS_SIZE/4-1,%d0
 i_clr:  clr.l   (%a0)+
         dbra    %d0,i_clr
         move.b  #L0+12,STAT_L               | until the real layout is known
@@ -205,6 +224,7 @@ i_clr:  clr.l   (%a0)+
         movec   %d0,%vbr                    | from here our handlers report faults
 
         bsr     probe_led
+        bsr     tm_init
         bsr     find_serial                 | sets SER_BASE, inits UART
         bsr     find_kbd                    | sets KBD_ST / KBD_DT
         lea     s_banner,%a0                | banner to serial too, now it is set up
@@ -215,8 +235,8 @@ i_clr:  clr.l   (%a0)+
         move.l  LOWRAM_VAR,%d0
         and.l   #0x00FFFFFF,%d0
         or.l    #0xFF000000,%d0
-        add.l   #0x1FFF,%d0
-        and.l   #0xFFFFE000,%d0             | round up to 8KB
+        addq.l  #3,%d0
+        andi.w  #0xFFFC,%d0                 | round up to a long
         cmp.l   #0xFF800000,%d0
         bcs.s   lr_bad                      | below the 8MB RAM window: invalid
         cmp.l   #IMG_BASE,%d0
@@ -251,6 +271,23 @@ mm_ok:  move.l  %d0,%d5                     | RAM base
         bsr     cpystr
         move.l  SEGTAB,%d0
         bsr     hex32
+        clr.b   (%a1)
+        lea     BUF,%a0
+        bsr     sayl
+        lea     BUF,%a1                     | the hole for the program itself
+        lea     s_prog,%a0
+        bsr     cpystr
+        move.l  #IMG_BASE,%d0
+        bsr     hex32
+        move.b  #0x2D,(%a1)+
+        move.l  #IMG_END,%d0
+        bsr     hex32
+        lea     s_prog2,%a0
+        bsr     cpystr
+        move.l  #IMG_END-IMG_BASE,%d0
+        bsr     dec32
+        lea     s_prog3,%a0
+        bsr     cpystr
         clr.b   (%a1)
         lea     BUF,%a0
         bsr     sayl
@@ -364,7 +401,23 @@ note_err:
         move.l  %d2,ERR_G
         move.b  TESTNO,ERR_T
         bsr     show_status
-        | fall through: show the address on the LEDs
+        movem.l %d0/%a1,-(%sp)
+        moveq   #0,%d0                      | seen this address before?
+        move.b  FAILN,%d0
+        lea     FAILTAB,%a1
+        bra.s   ne_chk
+ne_lp:  cmpa.l  (%a1)+,%a0
+        beq.s   ne_old
+ne_chk: dbra    %d0,ne_lp
+        cmpi.b  #MAXFAIL,FAILN
+        bcc.s   ne_old                      | table full: status line only
+        move.l  %a0,(%a1)                   | A1 is at the first free entry
+        addq.b  #1,FAILN
+        movem.l (%sp)+,%d0/%a1
+        bsr.s   err_flash                   | new address: stop and show it
+        bra     tm_sync                     | the LED clock restarts after the wait
+ne_old: movem.l (%sp)+,%d0/%a1
+        rts
 
 | ---- failing address A0 on the LEDs: bits 7-0, 15-8, 23-16 for 1 s each,
 | then 1 s dark (preserves regs; input is still polled) ----
@@ -814,6 +867,7 @@ tf_p:   move.l  %d0,PAT
         move.w  #FADE_SECS,WAIT_S
 tf_w:   bsr     show_status                 | countdown (screen only)
         bsr     one_sec
+        bsr     led_tick
         subq.w  #1,WAIT_S
         bne.s   tf_w
         bsr     show_status
@@ -1358,8 +1412,11 @@ go_full:                                    | full mode, restart the sequence
 
 | ---- show the address in A0 on the LEDs, then poll input (preserves regs) ----
 poll_led:
-        tst.l   ERRCNT                      | after an error the LEDs only show errors
-        bne     poll_keys
+        tst.b   FAILN                       | after an error the LEDs only show errors
+        beq.s   pl_prog
+        bsr     led_tick
+        bra     poll_keys
+pl_prog:
         movem.l %d0-%d1,-(%sp)
         move.l  %a0,%d0
         sub.l   LED_BASE,%d0
@@ -1373,6 +1430,113 @@ pl_ok:  move.b  %d0,%d1
         bsr     led_set
         movem.l (%sp)+,%d0-%d1
         bra     poll_keys
+
+| ---- after errors: the failed addresses on the LEDs in turn, a phase a second:
+| bits 7-0, 15-8, 23-16, dark (preserves regs; no-op before the first error) ----
+led_tick:
+        tst.b   FAILN
+        beq     lt_ret
+        movem.l %d0-%d1/%a0,-(%sp)
+        bsr     tm_delta
+        add.l   %d0,TM_ACC
+        move.l  TM_PS,%d1
+        bne.s   lt_cmp
+        move.l  #NOTM_CALLS,%d1
+lt_cmp: cmp.l   TM_ACC,%d1
+        bhi.s   lt_show                     | phase not over yet
+        clr.l   TM_ACC
+        addq.b  #1,FL_PH
+        cmpi.b  #4,FL_PH
+        bcs.s   lt_show
+        clr.b   FL_PH                       | next address
+        addq.b  #1,FL_IDX
+        move.b  FL_IDX,%d0
+        cmp.b   FAILN,%d0
+        bcs.s   lt_show
+        clr.b   FL_IDX
+lt_show:
+        moveq   #0,%d0
+        move.b  FL_IDX,%d0
+        lsl.w   #2,%d0
+        lea     FAILTAB,%a0
+        move.l  0(%a0,%d0.w),%d0
+        moveq   #0,%d1
+        move.b  FL_PH,%d1
+        cmpi.b  #3,%d1
+        beq.s   lt_dark
+        lsl.b   #3,%d1
+        lsr.l   %d1,%d0
+        move.b  %d0,%d1
+        bra.s   lt_set
+lt_dark:
+        moveq   #0,%d1
+lt_set: bsr     led_set
+        movem.l (%sp)+,%d0-%d1/%a0
+lt_ret: rts
+
+| ---- D0 = timer counts since the last call (1 per call without a timer) ----
+tm_delta:
+        tst.l   TM_PS
+        bne.s   td_tm
+        moveq   #1,%d0
+        rts
+td_tm:  move.l  %d1,-(%sp)
+        bsr.s   tm_read
+        move.w  TM_LAST,%d1
+        move.w  %d0,TM_LAST
+        sub.w   %d0,%d1                     | it counts down; mod 65536
+        moveq   #0,%d0
+        move.w  %d1,%d0
+        move.l  (%sp)+,%d1
+        rts
+
+| ---- D0.w = timer 3 count ----
+tm_read:
+        moveq   #0,%d0
+        move.b  PTM_T3M,%d0
+        lsl.w   #8,%d0
+        move.b  PTM_T3L,%d0
+        rts
+
+| ---- start a fresh LED phase from now (preserves regs) ----
+tm_sync:
+        move.l  %d0,-(%sp)
+        bsr.s   tm_delta
+        clr.l   TM_ACC
+        move.l  (%sp)+,%d0
+        rts
+
+| ---- timer 3 free-running at clock / 8, no interrupt; TM_PS = counts per
+| second, measured against the delay loop; left 0 if the timer is missing or
+| doesn't count ----
+tm_init:
+        movem.l %d0-%d2/%a0,-(%sp)
+        lea     PTM_CR2,%a0
+        bsr     badaddr
+        tst.l   %d0
+        bne.s   ti_ret
+        clr.b   PTM_CR2                     | CR2: select CR3; timer 2 idle
+        move.b  #0x03,PTM_CR13              | CR3: internal clock / 8, 16-bit, continuous, no IRQ
+        move.b  #0x01,PTM_CR2               | CR2: select CR1
+        clr.b   PTM_CR13                    | CR1: timers out of preset; timer 1 idle
+        move.b  #0xFF,PTM_T3M               | latch 0xFFFF, which also starts timer 3
+        move.b  #0xFF,PTM_T3L
+        bsr.s   tm_read
+        move.w  %d0,%d2
+        move.l  #ONE_SEC/32,%d1             | 1/32 s
+ti_dl:  subq.l  #1,%d1
+        bne.s   ti_dl
+        bsr.s   tm_read
+        sub.w   %d0,%d2
+        cmpi.w  #4,%d2
+        bcs.s   ti_ret                      | not counting: LED phases by poll count
+        moveq   #0,%d0
+        move.w  %d2,%d0
+        lsl.l   #5,%d0
+        move.l  %d0,TM_PS
+        bsr.s   tm_sync
+ti_ret: movem.l (%sp)+,%d0-%d2/%a0
+        rts
 
 do_reboot:                                  | restart through the reset vector, like power-on
         move.w  #0x2700,%sr
@@ -1667,6 +1831,9 @@ s_serfmt: .asciz ", 9600 8N1"
 s_mem:    .asciz "Memory: "
 s_kb:     .asciz " KB at "
 s_test:   .asciz ", testing from "
+s_prog:   .asciz "Program: "
+s_prog2:  .asciz " ("
+s_prog3:  .asciz " bytes), not tested"
 s_quick:  .asciz "Quick test  "
 s_full:   .asciz "Full test  "
 s_cyc:    .asciz "Cycle "
@@ -1733,3 +1900,7 @@ cardtab:
         .asciz  "HP98259"                   | bubble memory
         .byte   0
         .balign 2
+
+| variables and stack follow the code (see VARS); nothing is loaded there
+        .balign 256
+code_end:

@@ -4,8 +4,6 @@ OBJDUMP = m68k-linux-gnu-objdump
 PYTHON  = python3
 
 LOAD    = 0xFFF80000
-# code must end below the variables: VARS - LOAD in ramtest.s (0xFFF83000 - 0xFFF80000)
-MAXCODE = 12288
 SRC     = ramtest.s
 OBJ     = ramtest.o
 BIN     = ramtest.bin
@@ -22,8 +20,6 @@ $(OBJ): $(SRC)
 # code has absolute refs (vector table) so it must be linked at the load address
 $(BIN): $(OBJ)
 	$(LD) -Ttext=$(LOAD) -e _start --oformat=binary $< -o $@
-	@size=$$(stat -c %s $@); if [ $$size -gt $(MAXCODE) ]; then \
-		echo "$@: $$size bytes overlaps the variables at +$(MAXCODE)"; rm -f $@; exit 1; fi
 
 $(IMAGE): $(BIN) make_lif.py
 	$(PYTHON) make_lif.py $(BIN) $(IMAGE) $(LOAD)
