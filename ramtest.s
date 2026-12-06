@@ -1,72 +1,169 @@
-| HP9000/310 RAM test, booted via rbootd.  Link/load at 0xFFF80000 (see Makefile).
+| HP 9000/310 memory test.  Booted over the network by rbootd; loaded and run at
+| 0xFFF80000 (see Makefile).
 |
-| Test algorithm copied from the boot ROM (merged.bin.s, routine at 0x6C4):
-|   seed memory with 0xEEEE1111, then 8 passes.  Each pass: swap the two pattern
-|   registers, rotate each 16-bit half left by 1, then walk the region comparing
-|   the OLD pattern and writing the NEW one.  Direction per pass (as ROM, from
-|   bit 1 of its pass counter): up, down, down, up, up, down, down, up.
-|   Last pass leaves 0xEEEE1111 in memory, so the cycle repeats forever.
+| Tests:
+|   0  Address test, walking ones      each address bit flipped alone, others checked
+|   1  Address test, own address       every long holds its address, then its complement
+|   2  Moving inversions, ones&zeros   fill, check+invert upwards, check+restore downwards
+|   3  Moving inversions, 8-bit        same with 0x01010101 << 0..7
+|   4  Moving inversions, random       same with two random patterns
+|   5  Block move, 64 moves            patterned half copied back and forth 64 times
+|   6  Random number sequence          random fill, check+complement, check
+|   7  Modulo 20, random pattern       every 20th long vs. the rest, all 20 offsets
+|   8  Bit fade, 2 patterns            fill, wait FADE_SECS, check; zeros then ones
+|   9  Hammer test                     pairs of addresses 32 KB apart read repeatedly
 |
-| Output: ROM console (JSR 0x150) and serial (98626/98644 DCA, 9600 8N1).
-| Runs until SPACE (serial ' ' or keyboard) -> cold restart through the ROM reset vector.
+| Quick mode (the default) runs tests 0 and 1 only.  F on the keyboard or the
+| serial line switches to full mode and restarts from test 0 (errors are kept).
 |
-| Hardware facts: addresses/registers from NetBSD hp300 + the ROM dump; the LED
-| latch 0x1FFFF is what the ROM itself writes.  Keyboard status/data addresses are
-| taken from the ROM's own variable block (so DIO keyboards work too); space is
-| data byte 0x63 with status bits 7:6 = 10 (from the ROM's key table at 0x676E).
+| RAM tested: from the lowest free RAM up to the image, and from the end of the
+| image to 0xFFFFF000.  The image itself (code, variables, stack) is not tested.
+|
+| Output goes to the screen (system print routine at 0x150) and to a 98626/98644
+| serial card at 9600 8N1 if there is one.  The keyboard Reset key (a level 7
+| NMI) or a space on the serial line reboots through the reset vector.
+|
+| LEDs, until the first error: progress, (address - lowest tested address) scaled
+| to 8 bits.  On every error the test stops and shows the failing address on
+| the LEDs, one byte per second: bits 7-0, then 15-8, then 23-16 (the 68010 has
+| a 24-bit address bus), then 1 s dark, and carries on.  After the first error
+| the LEDs stay dark apart from these.
 
         .text
         .globl  _start
 
-        .equ    ROM_PRINT,   0x150
-        .equ    ROM_VARS,    0xFFFFFED4     | ROM variable-block pointer
-        .equ    LOWRAM_VAR,  0xFFFFFDCE
-        .equ    RAM_TOP,     0xFFFFF000
+| ---- system locations ----
+        .equ    SYS_PRINT,   0x150          | print routine: D0 = line, A0 = string
+        .equ    SYS_VARS,    0xFFFFFED4     | pointer to the system variable block
+        .equ    LOWRAM_VAR,  0xFFFFFDCE     | lowest free RAM
+        .equ    SYSFLAG,     0xFFFFFED2     | b0 50-col, b3 no kbd, b5 no int HP-IB, b6 hi-res CRT
+        .equ    SYSFLAG2,    0xFFFFFEDA     | b2 68000
+        .equ    KBDTYPE,     0x2CD          | in the variable block: 1 = ITF keyboard
+        .equ    KBD_ST_OFF,  162            | in the variable block: keyboard status address
+        .equ    KBD_DT_OFF,  166            | in the variable block: keyboard data address
+        .equ    LED_ADDR,    0x0001FFFF
+        .equ    LED_INVERT,  1              | set 0 if LEDs look inverted
+        .equ    HIL_BASE,    0x00428000     | keyboard: data @+1, status/command @+3
+        .equ    KBD_ENABLE,  0x5C           | 8041 cmd: unmask keyboard, knob and Reset
+        .equ    KBD_MASKALL, 0x5F           | 8041 cmd: mask all keyboard interrupts
+        .equ    KBD_CLRRST,  0xB2           | 8041 cmd: clear Reset (stops its NMI)
+        .equ    INT_HPIBST,  0x00478005     | bit 2 = keyboard raised the NMI
+        .equ    DMA_DISARM0, 0x00500000     | 98620 DMA; the B decodes A15, so +0x8000 faults
+        .equ    DIO_BASE,    0x00600000     | select code n at DIO_BASE + n * 0x10000
+
+| ---- memory layout ----
+        .equ    RAM_TOP,     0xFFFFF000     | top of tested RAM (system variables above)
         .equ    IMG_BASE,    0xFFF80000
         .equ    IMG_END,     0xFFF84000
         .equ    STACK_TOP,   0xFFF84000
-        .equ    FALLBACK_LOW,0xFFE00000     | used if ROM's LOWRAM looks invalid (2MB)
-        .equ    LED_ADDR,    0x0001FFFF
-        .equ    LED_INVERT,  1              | set 0 if LEDs look inverted
-        .equ    BLINK_CNT,   0x00030000
-        .equ    L0,          8              | first screen line used
-        .equ    HIL_BASE,    0x00428000     | data @+1, status/cmd @+3
-        .equ    KEY_SPACE,   0x62           | data byte for space (ROM key table: 0x3C + index 39)
-        .equ    DIO_BASE,    0x00600000
-        .equ    CHUNK,       1024           | longs between key polls
+        .equ    FALLBACK_LOW,0xFFE00000     | used if the lowest-free-RAM value looks invalid
+        .equ    NSEG,        2              | RAM segments (below and above the image)
 
-| variables (inside image area, never tested)
-        .equ    PROBE_SP,    0xFFF82000     | long
-        .equ    SEG_S,       0xFFF82004     | long
-        .equ    SEG_E,       0xFFF82008     | long
-        .equ    LED_OK,      0xFFF8200C     | byte
-        .equ    PRINT_FLAG,  0xFFF8200D     | byte
-        .equ    HB,          0xFFF8200E     | byte  heartbeat
-        .equ    PASSNO,      0xFFF8200F     | byte  led pass code
-        .equ    SEGTAB,      0xFFF82010     | 4 longs
-        .equ    SER_BASE,    0xFFF82020     | long (0 = none)
-        .equ    CYCLE,       0xFFF82024     | long
-        .equ    ERRCNT,      0xFFF82028     | long
-        .equ    ERR_A,       0xFFF8202C     | long
-        .equ    ERR_E,       0xFFF82030     | long
-        .equ    ERR_G,       0xFFF82034     | long
-        .equ    HIL_ST,      0xFFF82038     | byte
-        .equ    HIL_DT,      0xFFF82039     | byte
-        .equ    KBD_ST,      0xFFF8203A     | long: keyboard status register address
-        .equ    KBD_DT,      0xFFF8203E     | long: keyboard data register address
-        .equ    POLLS,       0xFFF82050     | long: poll count
-        .equ    LSR_SEEN,    0xFFF82054     | OR of serial LSR values seen
-        .equ    LSR_LAST,    0xFFF82055
-        .equ    KST_SEEN,    0xFFF82056     | OR of kbd status values seen
-        .equ    KST_LAST,    0xFFF82057
-        .equ    BUF2,        0xFFF82180     | second text buffer
-        .equ    BUF,         0xFFF82100     | text buffer
+| ---- tuning ----
+        .equ    L0,          0              | first screen line used
+        .equ    CHUNK,       1024           | loop iterations between input polls
+        .equ    PADW,        76             | status lines are padded to this width
+        .equ    ONE_SEC,     555000         | delay loop count for ~1 s at 10 MHz
+        .equ    FADE_SECS,   300            | bit fade wait per pattern
+        .equ    HAM_DIST,    0x8000         | hammer: distance between the two addresses
+        .equ    HAM_COUNT,   10000          | hammer: reads of each pair
+        .equ    QUICK_N,     2              | tests run in quick mode
+        .equ    KEY_F,       0x73           | keyboard keycode of the F key
+
+| ---- variables (inside the image, never tested; code must stay below VARS) ----
+        .equ    VARS,        0xFFF83000
+        .equ    PROBE_SP,    VARS+0x00      | long: SP to unwind to if a probe faults
+        .equ    SEG_S,       VARS+0x04      | long: current segment start
+        .equ    SEG_E,       VARS+0x08      | long: current segment end
+        .equ    LED_OK,      VARS+0x0C      | byte
+        .equ    PRINT_FLAG,  VARS+0x0D      | byte: inside the system print routine
+        .equ    TESTNO,      VARS+0x0F      | byte: current test number
+        .equ    SEGTAB,      VARS+0x10      | NSEG x (start, end)
+        .equ    SER_BASE,    VARS+0x20      | long: serial card (0 = none)
+        .equ    CYCLE,       VARS+0x24      | long: completed cycles
+        .equ    ERRCNT,      VARS+0x28      | long
+        .equ    ERR_A,       VARS+0x2C      | long: last error address
+        .equ    ERR_E,       VARS+0x30      | long: expected
+        .equ    ERR_G,       VARS+0x34      | long: read
+        .equ    KBD_ST,      VARS+0x38      | long: keyboard status register address
+        .equ    KBD_DT,      VARS+0x3C      | long: keyboard data register address
+        .equ    STAT_L,      VARS+0x40      | byte: first status line
+        .equ    NEXTL,       VARS+0x41      | byte: next free line during start-up
+        .equ    SER_ID,      VARS+0x42      | byte: serial card ID
+        .equ    ERR_T,       VARS+0x43      | byte: test of last error
+        .equ    TNAME,       VARS+0x44      | long: current test name
+        .equ    STEP,        VARS+0x48      | word: current step of the test
+        .equ    STEPS,       VARS+0x4A      | word: steps in the test
+        .equ    WAIT_S,      VARS+0x4C      | word: seconds left in a wait (0 = none)
+        .equ    SER_LAST,    VARS+0x50      | long: test/step last sent to serial
+        .equ    ERR_SHOWN,   VARS+0x54      | long: error count last sent to serial
+        .equ    PAT,         VARS+0x58      | long: pattern parameter
+        .equ    OFF,         VARS+0x5C      | long: offset parameter
+        .equ    SEED,        VARS+0x60      | long: random seed parameter
+        .equ    RSTATE,      VARS+0x64      | long: random generator state
+        .equ    BODY,        VARS+0x68      | long: routine run by each_seg
+        .equ    TPTR,        VARS+0x6C      | long: next test table entry
+        .equ    LOOPI,       VARS+0x70      | long: test step loop counter
+        .equ    BM_LEN,      VARS+0x74      | long: block move half length
+        .equ    FULL,        VARS+0x78      | byte: 1 = full mode
+        .equ    LED_SHIFT,   VARS+0x79      | byte: LED value = (address - LED_BASE) >> this
+        .equ    LED_BASE,    VARS+0x7C      | long
+        .equ    SR_RUN,      VARS+0x80      | word: SR while testing (lets the serial interrupt in)
+        .equ    RX_HEAD,     VARS+0x82      | byte: serial receive ring, written by ser_isr
+        .equ    RX_TAIL,     VARS+0x83      | byte: read by poll_keys
+        .equ    SPURIOUS,    VARS+0x84      | long: interrupts at the serial level it didn't raise
+        .equ    RXBUF,       VARS+0x88      | 16 bytes
+        .equ    RXMASK,      15
+        .equ    BUF,         VARS+0x100     | 128-byte text buffer
+        .equ    BUF2,        VARS+0x180     | 128-byte text buffer
 
         .macro  LEDW reg                    | logical value in \reg (1 = lit), destroys \reg
         .if LED_INVERT
         not.b   \reg
         .endif
         move.b  \reg,LED_ADDR
+        .endm
+
+| Count D4 down; every CHUNK times show A0 on the LEDs and poll for input.
+        .macro  POLL
+        subq.w  #1,%d4
+        bne.s   9f
+        bsr     poll_led
+        move.w  #CHUNK,%d4
+9:
+        .endm
+
+| xorshift32 step: \r = next random value, \t is scratch
+        .macro  RND r,t
+        move.l  \r,\t
+        lsl.l   #8,\t
+        lsl.l   #5,\t
+        eor.l   \t,\r                       | ^= << 13
+        move.l  \r,\t
+        clr.w   \t
+        swap    \t
+        lsr.l   #1,\t
+        eor.l   \t,\r                       | ^= >> 17
+        move.l  \r,\t
+        lsl.l   #5,\t
+        eor.l   \t,\r                       | ^= << 5
+        .endm
+
+| Compare (A0) with D1; record an error if different.  Uses D2.
+        .macro  CHECK
+        move.l  (%a0),%d2
+        cmp.l   %d1,%d2
+        beq.s   8f
+        bsr     note_err
+8:
+        .endm
+
+| Address test offsets: 0 -> 4 -> 8 -> 16 ...
+        .macro  NEXTOFF r
+        tst.l   \r
+        bne.s   7f
+        moveq   #2,\r
+7:      add.l   \r,\r
         .endm
 
 _start:
@@ -79,7 +176,11 @@ vectors:
         .long   exc_bus                     | 2
         .long   exc_addr                    | 3
         .long   exc_ill                     | 4
-        .rept   251
+        .rept   26                          | 5..30
+        .long   exc_other
+        .endr
+        .long   exc_nmi                     | 31: level 7 autovector (NMI)
+        .rept   224                         | 32..255
         .long   exc_other
         .endr
 
@@ -87,50 +188,37 @@ vectors:
 init:
         move.w  #0x2700,%sr
         lea     STACK_TOP,%sp
-        clr.l   PROBE_SP
-        clr.b   LED_OK
-        clr.b   PRINT_FLAG
-        clr.b   HB
-        clr.l   SER_BASE
-        clr.l   CYCLE
-        clr.l   ERRCNT
-        clr.l   ERR_A
-        clr.l   ERR_E
-        clr.l   ERR_G
-        clr.l   POLLS
-        clr.l   LSR_SEEN
-        clr.b   HIL_ST
-        clr.b   HIL_DT
-        lea     s_banner,%a0                | proof of life, using ROM's own vectors
+        lea     VARS,%a0                    | clear variables and buffers
+        move.w  #0x200/4-1,%d0
+i_clr:  clr.l   (%a0)+
+        dbra    %d0,i_clr
+        move.b  #L0+12,STAT_L               | until the real layout is known
+        move.b  #L0+1,NEXTL
+        move.l  #0x2545F491,RSTATE
+        move.w  #0x2700,SR_RUN              | polled serial until an interrupt is set up
+        moveq   #-1,%d0
+        move.l  %d0,SER_LAST
+        lea     s_banner,%a0
         moveq   #L0,%d0
-        bsr     rom_print
+        bsr     con_print
         move.l  #vectors,%d0
         movec   %d0,%vbr                    | from here our handlers report faults
 
         bsr     probe_led
         bsr     find_serial                 | sets SER_BASE, inits UART
         bsr     find_kbd                    | sets KBD_ST / KBD_DT
-        tst.b   LED_OK
-        bne.s   i_led
-        lea     s_ledbad,%a0                | only mention LEDs if the write faulted
-        moveq   #L0+6,%d0
-        bsr     say
-i_led:  lea     s_serok,%a0
-        tst.l   SER_BASE
-        bne.s   i_ser
-        lea     s_sernone,%a0
-i_ser:  moveq   #L0+1,%d0
-        bsr     say
+        lea     s_banner,%a0                | banner to serial too, now it is set up
+        bsr     say_ser
+        bsr     hw_info
 
-        | ---- work out RAM segments from ROM's LOWRAM ----
-        move.l  LOWRAM_VAR,%d4              | raw value (for display)
-        move.l  %d4,%d0
+        | ---- RAM segments: lowest free RAM .. image, image end .. RAM_TOP ----
+        move.l  LOWRAM_VAR,%d0
         and.l   #0x00FFFFFF,%d0
         or.l    #0xFF000000,%d0
         add.l   #0x1FFF,%d0
         and.l   #0xFFFFE000,%d0             | round up to 8KB
         cmp.l   #0xFF800000,%d0
-        bcs.s   lr_bad                      | below 8MB window: invalid
+        bcs.s   lr_bad                      | below the 8MB RAM window: invalid
         cmp.l   #IMG_BASE,%d0
         bcs.s   lr_ok
 lr_bad: move.l  #FALLBACK_LOW,%d0
@@ -140,8 +228,8 @@ lr_ok:  lea     SEGTAB,%a0
         move.l  #IMG_END,(%a0)+
         move.l  #RAM_TOP,(%a0)+
 
-        | ---- total memory: ROM's RAM base (variable block) .. top of address space ----
-        move.l  ROM_VARS,%d0                | ROM keeps the block at the bottom of RAM
+        | ---- total memory: the system variable block sits at the bottom of RAM ----
+        move.l  SYS_VARS,%d0
         cmp.l   #0xFF800000,%d0
         bcs.s   mm_bad
         cmp.l   #IMG_BASE,%d0
@@ -154,7 +242,7 @@ mm_ok:  move.l  %d0,%d5                     | RAM base
         lea     BUF,%a1
         lea     s_mem,%a0
         bsr     cpystr
-        bsr     dec16
+        bsr     dec32
         lea     s_kb,%a0
         bsr     cpystr
         move.l  %d5,%d0
@@ -165,130 +253,660 @@ mm_ok:  move.l  %d0,%d5                     | RAM base
         bsr     hex32
         clr.b   (%a1)
         lea     BUF,%a0
-        moveq   #L0+2,%d0
-        bsr     say
+        bsr     sayl
 
-| ================= main loop: forever, until SPACE =================
+        | ---- LED scale: smallest power-of-two step that fits the range in 8 bits ----
+        move.l  SEGTAB,%d1
+        move.l  %d1,LED_BASE
+        move.l  #RAM_TOP-1,%d0
+        sub.l   %d1,%d0                     | highest offset
+        moveq   #0,%d2
+ls_lp:  move.l  %d0,%d3
+        lsr.l   %d2,%d3
+        cmpi.l  #255,%d3
+        bls.s   ls_ok
+        addq.w  #1,%d2
+        bra.s   ls_lp
+ls_ok:  move.b  %d2,LED_SHIFT
+        move.b  NEXTL,STAT_L                | status lines follow the start-up report
+
+| ---- (re)start the test sequence; F jumps here from anywhere ----
+restart:
+        move.w  #0x2700,%sr
+        lea     STACK_TOP,%sp
+        clr.b   PRINT_FLAG
+        clr.l   CYCLE
+        moveq   #-1,%d0
+        move.l  %d0,SER_LAST
+        lea     BUF,%a0                     | clear the exception line
+        movea.l %a0,%a1
+        bsr     pad
+        moveq   #0,%d0
+        move.b  STAT_L,%d0
+        addq.w  #3,%d0
+        bsr     con_print
+        move.w  SR_RUN,%sr                  | from here serial input arrives by interrupt
+
+| ================= main loop: run every test in the table, forever =================
 cycle:
-        moveq   #1,%d7                      | two segments
-        lea     SEGTAB,%a5
-segloop:
-        move.l  (%a5)+,SEG_S
-        move.l  (%a5)+,SEG_E
-        move.b  #0,PASSNO
-        bsr     show_status                 | "seeding"
-        bsr     seed                        | fill with 0xEEEE1111
-        move.l  #0xEEEE1111,%d0             | ROM start values
-        move.l  #0x88887777,%d1
-        moveq   #-1,%d3                     | ROM's pass counter (bit1 = direction)
-        moveq   #8,%d6                      | 8 passes
-pass:   exg     %d0,%d1                     | D0 = new pattern, D1 = old (expected)
-        rol.w   #1,%d0
-        swap    %d0
-        rol.w   #1,%d0
-        swap    %d0
-        move.b  #9,%d2
-        sub.b   %d6,%d2                     | pass number 1..8
-        move.b  %d2,PASSNO
-        bsr     show_status
-        btst    #1,%d3
-        beq.s   p_down
-        bsr     walk_up
-        bra.s   p_next
-p_down: bsr     walk_down
-p_next: addq.w  #1,%d3
-        subq.w  #1,%d6
-        bne.s   pass
-        dbra    %d7,segloop
+        lea     testtab,%a0
+        move.l  %a0,TPTR
+t_next: movea.l TPTR,%a0
+        move.w  (%a0)+,%d0
+        bmi.s   t_done
+        tst.b   FULL
+        bne.s   t_run
+        cmpi.w  #QUICK_N,%d0                | quick mode: first tests only
+        bcc.s   t_done
+t_run:
+        move.b  %d0,TESTNO
+        move.l  (%a0)+,TNAME
+        movea.l (%a0)+,%a1
+        move.l  %a0,TPTR
+        clr.w   STEP
+        clr.w   STEPS
+        clr.w   WAIT_S
+        jsr     (%a1)                       | tests may change any register
+        bra.s   t_next
+t_done: addq.l  #1,CYCLE
+        bra.s   cycle
 
-        addq.l  #1,CYCLE
-        bsr     show_status
-        bra     cycle
+testtab:
+        .word   0
+        .long   n_t0, t_addr_walk
+        .word   1
+        .long   n_t1, t_own_addr
+        .word   2
+        .long   n_t2, t_mi_ones
+        .word   3
+        .long   n_t3, t_mi_8bit
+        .word   4
+        .long   n_t4, t_mi_rand
+        .word   5
+        .long   n_t5, t_block_move
+        .word   6
+        .long   n_t6, t_rand_seq
+        .word   7
+        .long   n_t7, t_mod20
+        .word   8
+        .long   n_t8, t_fade
+        .word   9
+        .long   n_t9, t_hammer
+        .word   -1
 
-| ---- seed: SEG_S..SEG_E <- 0xEEEE1111 ----
-seed:
-        movea.l SEG_S,%a0
-        movea.l SEG_E,%a2
-        move.l  #0xEEEE1111,%d2
-        move.w  #CHUNK,%d4
-sd_lp:  move.l  %d2,(%a0)+
-        subq.w  #1,%d4
-        bne.s   sd_c
-        bsr     poll_keys
-        move.w  #CHUNK,%d4
-sd_c:   cmpa.l  %a2,%a0
-        bcs.s   sd_lp
+| ---- run the routine in A1 once per RAM segment (SEG_S/SEG_E set for it) ----
+each_seg:
+        move.l  %a1,BODY
+        moveq   #0,%d0
+es_lp:  move.l  %d0,-(%sp)
+        lsl.l   #3,%d0
+        lea     SEGTAB,%a0
+        move.l  0(%a0,%d0.l),SEG_S
+        move.l  4(%a0,%d0.l),SEG_E
+        movea.l BODY,%a1
+        jsr     (%a1)
+        move.l  (%sp)+,%d0
+        addq.l  #1,%d0
+        cmpi.l  #NSEG,%d0
+        bcs.s   es_lp
         rts
 
-| ---- upward pass: compare D1, write D0 ----
-walk_up:
-        movea.l SEG_S,%a0
-        movea.l SEG_E,%a2
-        move.w  #CHUNK,%d4
-wu_lp:  move.l  (%a0),%d2
-        cmp.l   %d1,%d2
-        beq.s   wu_ok
-        bsr     note_err
-wu_ok:  move.l  %d0,(%a0)+
-        subq.w  #1,%d4
-        bne.s   wu_c
-        bsr     poll_keys
-        move.w  #CHUNK,%d4
-wu_c:   cmpa.l  %a2,%a0
-        bcs.s   wu_lp
-        rts
+| ---- start step D0.w of the current test and show it ----
+set_step:
+        move.w  %d0,STEP
+        bra     show_status
 
-| ---- downward pass ----
-walk_down:
-        movea.l SEG_E,%a0
-        movea.l SEG_S,%a2
-        move.w  #CHUNK,%d4
-wd_lp:  subq.l  #4,%a0
-        move.l  (%a0),%d2
-        cmp.l   %d1,%d2
-        beq.s   wd_ok
-        bsr     note_err
-wd_ok:  move.l  %d0,(%a0)
-        subq.w  #1,%d4
-        bne.s   wd_c
-        bsr     poll_keys
-        move.w  #CHUNK,%d4
-wd_c:   cmpa.l  %a2,%a0
-        bhi.s   wd_lp
-        rts
-
-| ---- record a miscompare: A0 = addr, D1 = expected, D2 = got ----
+| ---- record a miscompare: A0 = address, D1 = expected, D2 = read (preserves regs) ----
 note_err:
         addq.l  #1,ERRCNT
         move.l  %a0,ERR_A
         move.l  %d1,ERR_E
         move.l  %d2,ERR_G
+        move.b  TESTNO,ERR_T
+        bsr     show_status
+        | fall through: show the address on the LEDs
+
+| ---- failing address A0 on the LEDs: bits 7-0, 15-8, 23-16 for 1 s each,
+| then 1 s dark (preserves regs; input is still polled) ----
+err_flash:
+        movem.l %d0-%d2,-(%sp)
+        move.l  %a0,%d2
+        moveq   #2,%d0                      | three bytes, lowest first
+ef_lp:  move.b  %d2,%d1
+        bsr     led_set
+        move.l  %d0,-(%sp)
+        bsr     one_sec
+        move.l  (%sp)+,%d0
+        lsr.l   #8,%d2
+        dbra    %d0,ef_lp
+        moveq   #0,%d1
+        bsr     led_set
+        bsr     one_sec
+        movem.l (%sp)+,%d0-%d2
         rts
 
-| ---- screen/serial status lines (preserves all regs) ----
+| ---- next random number in D0 ----
+rand_next:
+        move.l  %d1,-(%sp)
+        move.l  RSTATE,%d0
+        RND     %d0,%d1
+        move.l  %d0,RSTATE
+        move.l  (%sp)+,%d1
+        rts
+
+| ================= segment routines (SEG_S..SEG_E) =================
+
+| fill with PAT
+fill_seg:
+        movea.l SEG_S,%a0
+        movea.l SEG_E,%a2
+        move.l  PAT,%d0
+        move.w  #CHUNK,%d4
+fl_lp:  move.l  %d0,(%a0)+
+        POLL
+        cmpa.l  %a2,%a0
+        bcs.s   fl_lp
+        rts
+
+| check every long equals PAT
+check_seg:
+        movea.l SEG_S,%a0
+        movea.l SEG_E,%a2
+        move.l  PAT,%d1
+        move.w  #CHUNK,%d4
+ck_lp:  CHECK
+        addq.l  #4,%a0
+        POLL
+        cmpa.l  %a2,%a0
+        bcs.s   ck_lp
+        rts
+
+| moving inversions with PAT: fill; upwards check PAT, write ~PAT;
+| downwards check ~PAT, write PAT
+mi_seg:
+        bsr     fill_seg
+        movea.l SEG_S,%a0
+        movea.l SEG_E,%a2
+        move.l  PAT,%d1
+        move.l  %d1,%d0
+        not.l   %d0
+mu_lp:  CHECK
+        move.l  %d0,(%a0)+
+        POLL
+        cmpa.l  %a2,%a0
+        bcs.s   mu_lp
+        movea.l SEG_E,%a0
+        movea.l SEG_S,%a2
+        exg     %d0,%d1                     | expect ~PAT, write PAT
+md_lp:  subq.l  #4,%a0
+        CHECK
+        move.l  %d0,(%a0)
+        POLL
+        cmpa.l  %a2,%a0
+        bhi.s   md_lp
+        rts
+
+| walking-ones address test.  Positions: base and base + 4 << k inside the
+| segment.  All hold P; each in turn is set to ~P and every other position must
+| still read P.  Done for P = 0x55555555 and 0xAAAAAAAA.
+aw_seg:
+        movea.l SEG_S,%a3
+        move.l  SEG_E,%d5
+        sub.l   %a3,%d5                     | segment size
+        move.l  #0x55555555,%d0
+        moveq   #1,%d4                      | two patterns
+aw_pat: moveq   #0,%d6
+aw_f:   move.l  %d0,0(%a3,%d6.l)            | every position = P
+        NEXTOFF %d6
+        cmp.l   %d5,%d6
+        bcs.s   aw_f
+        move.l  %d0,%d3
+        not.l   %d3                         | ~P
+        moveq   #0,%d7                      | position being flipped
+aw_o:   move.l  %d3,0(%a3,%d7.l)
+        moveq   #0,%d6
+aw_i:   cmp.l   %d7,%d6
+        beq.s   aw_in
+        lea     0(%a3,%d6.l),%a0
+        move.l  %d0,%d1
+        CHECK
+aw_in:  NEXTOFF %d6
+        cmp.l   %d5,%d6
+        bcs.s   aw_i
+        lea     0(%a3,%d7.l),%a0            | the flipped one itself
+        move.l  %d3,%d1
+        CHECK
+        move.l  %d0,(%a0)                   | restore P
+        bsr     poll_led
+        NEXTOFF %d7
+        cmp.l   %d5,%d7
+        bcs.s   aw_o
+        not.l   %d0
+        dbra    %d4,aw_pat
+        rts
+
+| own address: every long = its address, check and write the complement, check
+oa_seg:
+        movea.l SEG_S,%a0
+        movea.l SEG_E,%a2
+        move.w  #CHUNK,%d4
+oa_f:   move.l  %a0,%d0
+        move.l  %d0,(%a0)+
+        POLL
+        cmpa.l  %a2,%a0
+        bcs.s   oa_f
+        movea.l SEG_S,%a0
+oa_c:   move.l  %a0,%d1
+        CHECK
+        not.l   %d1
+        move.l  %d1,(%a0)+
+        POLL
+        cmpa.l  %a2,%a0
+        bcs.s   oa_c
+        movea.l SEG_S,%a0
+oa_c2:  move.l  %a0,%d1
+        not.l   %d1
+        CHECK
+        addq.l  #4,%a0
+        POLL
+        cmpa.l  %a2,%a0
+        bcs.s   oa_c2
+        rts
+
+| random number sequence from SEED: fill; check and write the complement;
+| check the complement
+rs_seg:
+        movea.l SEG_S,%a0
+        movea.l SEG_E,%a2
+        move.l  SEED,%d5
+        move.w  #CHUNK,%d4
+rs_f:   RND     %d5,%d3
+        move.l  %d5,(%a0)+
+        POLL
+        cmpa.l  %a2,%a0
+        bcs.s   rs_f
+        movea.l SEG_S,%a0
+        move.l  SEED,%d5
+rs_c:   RND     %d5,%d3
+        move.l  %d5,%d1
+        CHECK
+        not.l   %d1
+        move.l  %d1,(%a0)+
+        POLL
+        cmpa.l  %a2,%a0
+        bcs.s   rs_c
+        movea.l SEG_S,%a0
+        move.l  SEED,%d5
+rs_c2:  RND     %d5,%d3
+        move.l  %d5,%d1
+        not.l   %d1
+        CHECK
+        addq.l  #4,%a0
+        POLL
+        cmpa.l  %a2,%a0
+        bcs.s   rs_c2
+        rts
+
+| modulo 20 at offset OFF: write PAT to every 20th long, ~PAT to all the others
+| (twice), then check the PAT longs
+md_seg:
+        movea.l SEG_E,%a2
+        move.l  OFF,%d5
+        move.l  %d5,%d0
+        lsl.l   #2,%d0
+        movea.l SEG_S,%a3
+        adda.l  %d0,%a3                     | first long at this offset
+        move.l  PAT,%d0
+        move.w  #CHUNK,%d4
+        movea.l %a3,%a0
+mw_lp:  cmpa.l  %a2,%a0
+        bcc.s   mw_end
+        move.l  %d0,(%a0)
+        lea     80(%a0),%a0
+        POLL
+        bra.s   mw_lp
+mw_end: not.l   %d0
+        moveq   #1,%d7                      | two rounds
+mo_it:  movea.l SEG_S,%a0
+        moveq   #0,%d6                      | position mod 20
+mo_lp:  cmp.l   %d5,%d6
+        beq.s   mo_sk
+        move.l  %d0,(%a0)
+mo_sk:  addq.l  #4,%a0
+        addq.l  #1,%d6
+        moveq   #20,%d3
+        cmp.l   %d3,%d6
+        bcs.s   mo_c
+        moveq   #0,%d6
+mo_c:   POLL
+        cmpa.l  %a2,%a0
+        bcs.s   mo_lp
+        dbra    %d7,mo_it
+        movea.l %a3,%a0
+        move.l  PAT,%d1
+mc_lp:  cmpa.l  %a2,%a0
+        bcc.s   mc_end
+        CHECK
+        lea     80(%a0),%a0
+        POLL
+        bra.s   mc_lp
+mc_end: rts
+
+| block move: the first half A gets shifting patterns inverted every 8 bytes,
+| the second half B their complement; A and B are copied over each other 64
+| times (32-byte MOVEM blocks), ending with B -> A, then both are checked.
+bm_fill:                                    | A0 = start, D7 = 0 or -1 (invert)
+        movea.l %a0,%a2
+        adda.l  BM_LEN,%a2
+        moveq   #1,%d5
+bf_lp:  move.l  %d5,%d0
+        eor.l   %d7,%d0
+        move.l  %d0,(%a0)+
+        move.l  %d0,(%a0)+
+        not.l   %d0
+        move.l  %d0,(%a0)+
+        move.l  %d0,(%a0)+
+        rol.l   #1,%d5
+        POLL
+        cmpa.l  %a2,%a0
+        bcs.s   bf_lp
+        rts
+
+bm_check:                                   | A0 = start
+        movea.l %a0,%a2
+        adda.l  BM_LEN,%a2
+        moveq   #1,%d5
+bk_lp:  move.l  %d5,%d1
+        CHECK
+        addq.l  #4,%a0
+        CHECK
+        addq.l  #4,%a0
+        not.l   %d1
+        CHECK
+        addq.l  #4,%a0
+        CHECK
+        addq.l  #4,%a0
+        rol.l   #1,%d5
+        POLL
+        cmpa.l  %a2,%a0
+        bcs.s   bk_lp
+        rts
+
+bm_seg:
+        move.l  SEG_E,%d0
+        sub.l   SEG_S,%d0
+        lsr.l   #1,%d0
+        andi.l  #0xFFFFFFE0,%d0             | half, whole 32-byte blocks
+        beq.s   bm_ret
+        move.l  %d0,BM_LEN
+        movea.l SEG_S,%a3                   | A
+        movea.l %a3,%a6
+        adda.l  %d0,%a6                     | B
+        move.w  #CHUNK,%d4
+        movea.l %a3,%a0
+        moveq   #0,%d7
+        bsr     bm_fill
+        movea.l %a6,%a0
+        moveq   #-1,%d7
+        bsr     bm_fill
+        moveq   #0,%d6                      | move number
+bm_mv:  movea.l %a3,%a0                     | even: A -> B
+        movea.l %a6,%a1
+        btst    #0,%d6
+        beq.s   bm_go
+        exg     %a0,%a1                     | odd: B -> A
+bm_go:  movea.l %a0,%a2
+        adda.l  BM_LEN,%a2
+bc_lp:  movem.l (%a0)+,%d0-%d3/%d5/%d7/%a4-%a5
+        movem.l %d0-%d3/%d5/%d7/%a4-%a5,(%a1)
+        lea     32(%a1),%a1
+        POLL
+        cmpa.l  %a2,%a0
+        bcs.s   bc_lp
+        addq.w  #1,%d6
+        cmpi.w  #64,%d6
+        bcs.s   bm_mv
+        movea.l %a3,%a0
+        bsr     bm_check
+        movea.l %a6,%a0
+        bsr     bm_check
+bm_ret: rts
+
+| hammer: fill with PAT, read each pair (a, a + HAM_DIST) HAM_COUNT times for
+| a every 2 * HAM_DIST, then check the whole segment
+hm_seg:
+        bsr     fill_seg
+        movea.l SEG_S,%a3
+        move.l  SEG_E,%d6
+        sub.l   %a3,%d6                     | bytes left from A3; counting down this way
+                                            | can't wrap past 0xFFFFFFFF at the top segment
+hm_blk: cmpi.l  #HAM_DIST,%d6
+        bls.s   hm_chk                      | no room for the second address
+        move.l  %a3,%d0
+        add.l   #HAM_DIST,%d0
+        movea.l %d0,%a1
+        move.w  #HAM_COUNT-1,%d3
+hm_lp:  tst.l   (%a3)
+        tst.l   (%a1)
+        dbra    %d3,hm_lp
+        movea.l %a3,%a0
+        bsr     poll_led
+        sub.l   #2*HAM_DIST,%d6
+        bls.s   hm_chk
+        adda.l  #2*HAM_DIST,%a3
+        bra.s   hm_blk
+hm_chk: bra     check_seg
+
+| ================= tests =================
+
+t_addr_walk:
+        move.w  #1,STEPS
+        moveq   #1,%d0
+        bsr     set_step
+        lea     aw_seg,%a1
+        bra     each_seg
+
+t_own_addr:
+        move.w  #1,STEPS
+        moveq   #1,%d0
+        bsr     set_step
+        lea     oa_seg,%a1
+        bra     each_seg
+
+t_mi_ones:
+        move.w  #2,STEPS
+        moveq   #1,%d0
+        bsr     set_step
+        clr.l   PAT
+        lea     mi_seg,%a1
+        bsr     each_seg
+        moveq   #2,%d0
+        bsr     set_step
+        moveq   #-1,%d0
+        move.l  %d0,PAT
+        lea     mi_seg,%a1
+        bra     each_seg
+
+t_mi_8bit:                                  | 0x01010101 << 0..7 (the inversion covers ~)
+        move.w  #8,STEPS
+        clr.l   LOOPI
+t4_lp:  move.l  LOOPI,%d0
+        addq.w  #1,%d0
+        bsr     set_step
+        move.l  #0x01010101,%d1
+        move.l  LOOPI,%d0
+        lsl.l   %d0,%d1
+        move.l  %d1,PAT
+        lea     mi_seg,%a1
+        bsr     each_seg
+        addq.l  #1,LOOPI
+        cmpi.l  #8,LOOPI
+        bcs.s   t4_lp
+        rts
+
+t_mi_rand:
+        move.w  #2,STEPS
+        clr.l   LOOPI
+t5_lp:  move.l  LOOPI,%d0
+        addq.w  #1,%d0
+        bsr     set_step
+        bsr     rand_next
+        move.l  %d0,PAT
+        lea     mi_seg,%a1
+        bsr     each_seg
+        addq.l  #1,LOOPI
+        cmpi.l  #2,LOOPI
+        bcs.s   t5_lp
+        rts
+
+t_block_move:
+        move.w  #1,STEPS
+        moveq   #1,%d0
+        bsr     set_step
+        lea     bm_seg,%a1
+        bra     each_seg
+
+t_rand_seq:
+        move.w  #1,STEPS
+        moveq   #1,%d0
+        bsr     set_step
+        bsr     rand_next                   | never 0, so the sequence never sticks
+        move.l  %d0,SEED
+        lea     rs_seg,%a1
+        bra     each_seg
+
+t_mod20:                                    | steps 1-20: random P, 21-40: ~P
+        move.w  #40,STEPS
+        bsr     rand_next
+        move.l  %d0,SEED
+        clr.l   LOOPI
+t9_lp:  move.l  LOOPI,%d0
+        addq.w  #1,%d0
+        bsr     set_step
+        move.l  SEED,%d1
+        move.l  LOOPI,%d0
+        cmpi.l  #20,%d0
+        bcs.s   t9_p
+        not.l   %d1
+        subi.l  #20,%d0
+t9_p:   move.l  %d1,PAT
+        move.l  %d0,OFF
+        lea     md_seg,%a1
+        bsr     each_seg
+        addq.l  #1,LOOPI
+        cmpi.l  #40,LOOPI
+        bcs.s   t9_lp
+        rts
+
+t_fade:                                     | step 1: zeros, step 2: ones
+        move.w  #2,STEPS
+        clr.l   LOOPI
+tf_lp:  move.l  LOOPI,%d0
+        addq.w  #1,%d0
+        bsr     set_step
+        moveq   #0,%d0
+        tst.l   LOOPI
+        beq.s   tf_p
+        moveq   #-1,%d0
+tf_p:   move.l  %d0,PAT
+        lea     fill_seg,%a1
+        bsr     each_seg
+        move.w  #FADE_SECS,WAIT_S
+tf_w:   bsr     show_status                 | countdown (screen only)
+        bsr     one_sec
+        subq.w  #1,WAIT_S
+        bne.s   tf_w
+        bsr     show_status
+        lea     check_seg,%a1
+        bsr     each_seg
+        addq.l  #1,LOOPI
+        cmpi.l  #2,LOOPI
+        bcs.s   tf_lp
+        rts
+
+t_hammer:                                   | step 1: zeros, step 2: ones
+        move.w  #2,STEPS
+        moveq   #1,%d0
+        bsr     set_step
+        clr.l   PAT
+        lea     hm_seg,%a1
+        bsr     each_seg
+        moveq   #2,%d0
+        bsr     set_step
+        moveq   #-1,%d0
+        move.l  %d0,PAT
+        lea     hm_seg,%a1
+        bra     each_seg
+
+| ---- about one second, then poll input ----
+one_sec:
+        move.l  #ONE_SEC,%d0
+os_lp:  subq.l  #1,%d0
+        bne.s   os_lp
+        bra     poll_keys
+
+| ================= status display =================
+| Line STAT_L:   Cycle N  Test T [name]  step/steps  (wait S s)
+| Line STAT_L+1: No errors | Errors: N  Last: test T at A expected E got G
+| Serial gets the first line when the test or step changes, and the second
+| line when the error count changes.
 show_status:
         movem.l %d0-%d7/%a0-%a6,-(%sp)
         lea     BUF,%a1
+        lea     s_quick,%a0
+        tst.b   FULL
+        beq.s   ss_m
+        lea     s_full,%a0
+ss_m:   bsr     cpystr
         lea     s_cyc,%a0
         bsr     cpystr
         move.l  CYCLE,%d0
-        bsr     hex32
-        lea     s_p,%a0
+        bsr     dec32
+        lea     s_tst,%a0
         bsr     cpystr
-        move.b  PASSNO,%d0
-        addi.b  #0x30,%d0
-        move.b  %d0,(%a1)+
-        lea     s_seg,%a0
+        moveq   #0,%d0
+        move.b  TESTNO,%d0
+        bsr     dec32
+        move.b  #0x20,(%a1)+
+        move.b  #0x5B,(%a1)+                | [
+        movea.l TNAME,%a0
         bsr     cpystr
-        move.l  SEG_S,%d0
-        bsr     hex32
-        move.b  #0x2D,(%a1)+
-        move.l  SEG_E,%d0
-        bsr     hex32
-        clr.b   (%a1)
+        move.b  #0x5D,(%a1)+                | ]
+        tst.w   STEPS
+        beq.s   ss_w
+        move.b  #0x20,(%a1)+
+        move.b  #0x20,(%a1)+
+        moveq   #0,%d0
+        move.w  STEP,%d0
+        bsr     dec32
+        move.b  #0x2F,(%a1)+                | /
+        moveq   #0,%d0
+        move.w  STEPS,%d0
+        bsr     dec32
+ss_w:   tst.w   WAIT_S
+        beq.s   ss_1
+        lea     s_wait,%a0
+        bsr     cpystr
+        moveq   #0,%d0
+        move.w  WAIT_S,%d0
+        bsr     dec32
+        lea     s_secs,%a0
+        bsr     cpystr
+ss_1:   clr.b   (%a1)
+        moveq   #0,%d0                      | serial: only on a new test or step
+        move.b  TESTNO,%d0
+        swap    %d0
+        move.w  STEP,%d0
+        cmp.l   SER_LAST,%d0
+        beq.s   ss_1p
+        move.l  %d0,SER_LAST
         lea     BUF,%a0
-        moveq   #L0+3,%d0
-        bsr     rom_print                   | screen only; serial gets one combined line
+        bsr     say_ser
+ss_1p:  lea     BUF,%a0
+        bsr     pad
+        moveq   #0,%d0
+        move.b  STAT_L,%d0
+        bsr     con_print
 
         lea     BUF2,%a1
         tst.l   ERRCNT
@@ -299,110 +917,251 @@ show_status:
 ss_bad: lea     s_errs,%a0
         bsr     cpystr
         move.l  ERRCNT,%d0
-        bsr     hex32
-        lea     s_a,%a0
+        bsr     dec32
+        lea     s_last,%a0
+        bsr     cpystr
+        moveq   #0,%d0
+        move.b  ERR_T,%d0
+        bsr     dec32
+        lea     s_at,%a0
         bsr     cpystr
         move.l  ERR_A,%d0
         bsr     hex32
-        lea     s_e,%a0
+        lea     s_exp,%a0
         bsr     cpystr
         move.l  ERR_E,%d0
         bsr     hex32
-        lea     s_g,%a0
+        lea     s_got,%a0
         bsr     cpystr
         move.l  ERR_G,%d0
         bsr     hex32
 ss_pr:  clr.b   (%a1)
-        lea     BUF2,%a0
-        moveq   #L0+4,%d0
-        bsr     rom_print
-        lea     BUF,%a0                     | serial: single status line
-        bsr     ser_str
-        moveq   #0x20,%d0
-        bsr     ser_putc
+        move.l  ERRCNT,%d0                  | serial: only when the count changes
+        cmp.l   ERR_SHOWN,%d0
+        beq.s   ss_2p
+        move.l  %d0,ERR_SHOWN
         lea     BUF2,%a0
         bsr     say_ser
-
-        bsr     show_key
-
-        moveq   #0,%d1                      | LEDs: pass | heartbeat | error
-        move.b  PASSNO,%d1
-        eori.b  #0x10,HB
-        or.b    HB,%d1
-        tst.l   ERRCNT
-        beq.s   ss_led
-        ori.b   #0x80,%d1
-ss_led: bsr     led_set
+ss_2p:  lea     BUF2,%a0
+        bsr     pad
+        moveq   #0,%d0
+        move.b  STAT_L,%d0
+        addq.w  #1,%d0
+        bsr     con_print
         movem.l (%sp)+,%d0-%d7/%a0-%a6
         rts
 
-| ---- "LAST KEY" line (preserves all regs) ----
-show_key:
-        movem.l %d0-%d7/%a0-%a6,-(%sp)
-        lea     BUF,%a1
-        lea     s_key,%a0
-        bsr     cpystr
-        move.b  HIL_ST,%d0
-        bsr     hex8
+| pad the string ending at A1 (buffer A0) with spaces to PADW, so a shorter line
+| fully replaces a longer one on screen
+pad:    lea     PADW(%a0),%a2
+pd_lp:  cmpa.l  %a2,%a1
+        bcc.s   pd_e
         move.b  #0x20,(%a1)+
-        move.b  HIL_DT,%d0
-        bsr     hex8
-        lea     s_kbd,%a0
+        bra.s   pd_lp
+pd_e:   clr.b   (%a1)
+        rts
+
+| ================= start-up hardware report =================
+hw_info:
+        movem.l %d0-%d7/%a0-%a4,-(%sp)
+
+        | CPU, DMA
+        lea     BUF,%a1
+        lea     s_cpu,%a0
         bsr     cpystr
-        move.l  KBD_ST,%d0
-        bsr     hex32
+        move.b  #0x31,(%a1)+                | MC6801x...
+        btst    #2,SYSFLAG2
+        beq.s   hw_c1
+        move.b  #0x30,-1(%a1)               | ...or MC68000
+hw_c1:  move.b  #0x30,(%a1)+
+        lea     s_dma,%a0
+        bsr     cpystr
+        lea     DMA_DISARM0,%a0
+        bsr     badaddr_w
+        lea     s_none,%a2
+        tst.l   %d0
+        bne.s   hw_d1
+        lea     DMA_DISARM0+0x8000,%a0
+        bsr     badaddr_w
+        lea     s_dmab,%a2                  | the B faults here
+        tst.l   %d0
+        bne.s   hw_d1
+        lea     s_dmaa,%a2
+hw_d1:  movea.l %a2,%a0
+        bsr     cpystr
         clr.b   (%a1)
         lea     BUF,%a0
-        moveq   #L0+5,%d0
-        bsr     rom_print                   | screen only
-        lea     BUF2,%a1                    | diagnostics: are the polls running / seeing anything?
-        lea     s_dg,%a0
+        bsr     sayl
+
+        | display and keyboard
+        lea     BUF,%a1
+        lea     s_disp,%a0
         bsr     cpystr
-        move.l  POLLS,%d0
-        bsr     hex32
-        lea     s_dg2,%a0
+        lea     s_col80,%a0
+        btst    #0,SYSFLAG
+        beq.s   hw_v1
+        lea     s_col50,%a0
+hw_v1:  bsr     cpystr
+        btst    #6,SYSFLAG
+        beq.s   hw_v2
+        lea     s_hires,%a0
         bsr     cpystr
-        move.b  LSR_LAST,%d0
-        bsr     hex8
-        move.b  #0x2F,(%a1)+
-        move.b  LSR_SEEN,%d0
-        bsr     hex8
-        lea     s_dg3,%a0
+hw_v2:  lea     s_kbd,%a0
         bsr     cpystr
-        move.b  KST_LAST,%d0
-        bsr     hex8
-        move.b  #0x2F,(%a1)+
-        move.b  KST_SEEN,%d0
-        bsr     hex8
+        lea     s_none,%a0
+        btst    #3,SYSFLAG
+        bne.s   hw_k1
+        lea     s_kbdstd,%a0
+        move.l  SYS_VARS,%d0
+        cmp.l   #0xFF800000,%d0
+        bcs.s   hw_k1
+        movea.l %d0,%a2
+        tst.b   KBDTYPE(%a2)
+        beq.s   hw_k1
+        lea     s_kbditf,%a0
+hw_k1:  bsr     cpystr
         clr.b   (%a1)
-        lea     BUF2,%a0
-        moveq   #L0+8,%d0
-        bsr     rom_print
-        movem.l (%sp)+,%d0-%d7/%a0-%a6
-        rts
+        lea     BUF,%a0
+        bsr     sayl
 
-ser_str:                                    | A0 = NUL string, no newline
-        movem.l %d0/%a0,-(%sp)
+        | I/O: internal HP-IB (7), then every DIO select code that answers
+        lea     BUF,%a1
+        lea     s_sc,%a0
+        bsr     cpystr
+        moveq   #0,%d6                      | items so far
+        btst    #5,SYSFLAG
+        bne.s   hw_scan
+        lea     s_ihpib,%a0
+        bsr     cpystr
+        moveq   #1,%d6
+hw_scan:
+        moveq   #0,%d7                      | select code
+hw_sc:  move.l  %d7,%d0
+        swap    %d0
+        clr.w   %d0
+        add.l   #DIO_BASE+1,%d0             | ID register
+        movea.l %d0,%a0
+        bsr     badaddr
+        moveq   #1,%d4                      | card width in select codes
+        tst.l   %d0
+        bne.s   hw_nx
+        move.b  %d1,%d5
+        andi.b  #0x7F,%d5                   | drop the "remote console" bit
+        bsr     sc_sep
+        move.l  %d7,%d0
+        bsr     dec32
+        move.b  #0x20,(%a1)+
+        move.b  %d5,%d0
+        bsr     card_name
+        beq.s   hw_unk
+        bsr     cpystr
+        bra.s   hw_cnt
+hw_unk: lea     s_id,%a0
+        bsr     cpystr
+        move.b  %d5,%d0
+        bsr     hex8
+hw_cnt: addq.w  #1,%d6
+        move.b  %d5,%d0                     | double- and quad-wide cards
+        andi.b  #0x1F,%d0
+        cmpi.b  #26,%d0
+        bne.s   hw_w2
+        moveq   #4,%d4
+hw_w2:  cmpi.b  #28,%d0
+        beq.s   hw_w3
+        cmpi.b  #29,%d0
+        bne.s   hw_nx
+hw_w3:  moveq   #2,%d4
+hw_nx:  add.l   %d4,%d7
+        cmpi.l  #32,%d7
+        bcs.s   hw_sc
+        tst.w   %d6
+        bne.s   hw_io
+        lea     s_none,%a0
+        bsr     cpystr
+hw_io:  clr.b   (%a1)
+        lea     BUF,%a0
+        bsr     sayl
+
+        | serial console
+        lea     BUF,%a1
+        lea     s_ser,%a0
+        bsr     cpystr
         tst.l   SER_BASE
-        beq.s   ss_ret
-ss_lp:  move.b  (%a0)+,%d0
-        beq.s   ss_ret
-        bsr     ser_putc
-        bra.s   ss_lp
-ss_ret: movem.l (%sp)+,%d0/%a0
+        bne.s   hw_s1
+        lea     s_none,%a0
+        bsr     cpystr
+        bra.s   hw_s2
+hw_s1:  move.b  SER_ID,%d0
+        bsr     card_name
+        bne.s   hw_s3
+        lea     s_sergen,%a0
+hw_s3:  bsr     cpystr
+        lea     s_serfmt,%a0
+        bsr     cpystr
+hw_s2:  clr.b   (%a1)
+        lea     BUF,%a0
+        bsr     sayl
+
+        movem.l (%sp)+,%d0-%d7/%a0-%a4
         rts
 
-| ---- keyboard registers: use the addresses the ROM itself configured ----
+| ---- before an I/O item: ", " and wrap to a new line when long ----
+sc_sep: tst.w   %d6                         | first item: nothing to do
+        beq.s   is_ret
+        move.b  #0x2C,(%a1)+                | ','
+        move.l  %a1,%d0
+        sub.l   #BUF,%d0
+        cmp.l   #56,%d0
+        bcs.s   is_sp
+        clr.b   (%a1)
+        lea     BUF,%a0
+        bsr     sayl
+        lea     BUF,%a1
+        lea     s_sccont,%a0
+        bsr     cpystr
+        rts
+is_sp:  move.b  #0x20,(%a1)+
+is_ret: rts
+
+| ---- card name: D0.b = ID (remote bit cleared) -> A0 = name, Z set if unknown ----
+| Tries the full ID first (98644 is 0x42), then the primary ID (low 5 bits).
+card_name:
+        movem.l %d1-%d2,-(%sp)
+        move.b  %d0,%d2
+        bsr.s   cn_find
+        bne.s   cn_ret
+        andi.b  #0x1F,%d2
+        bsr.s   cn_find
+cn_ret: movem.l (%sp)+,%d1-%d2              | movem leaves the flags alone
+        rts
+cn_find:                                    | D2.b = ID; A0 = name, Z clear if found
+        lea     cardtab,%a0
+cf_nx:  move.b  (%a0)+,%d1
+        beq.s   cf_no                       | 0 ends the table
+        cmp.b   %d1,%d2
+        beq.s   cf_yes
+cf_sk:  tst.b   (%a0)+                      | skip this name
+        bne.s   cf_sk
+        bra.s   cf_nx
+cf_yes: moveq   #1,%d1                      | Z clear
+        rts
+cf_no:  suba.l  %a0,%a0
+        moveq   #0,%d1                      | Z set
+        rts
+
+| ================= devices =================
+
+| ---- keyboard: register addresses from the system variable block if valid ----
 find_kbd:
         movem.l %d0-%d3/%a0-%a1,-(%sp)
-        move.l  #HIL_BASE+3,KBD_ST          | default: internal HIL
+        move.l  #HIL_BASE+3,KBD_ST          | default: internal keyboard
         move.l  #HIL_BASE+1,KBD_DT
-        move.l  ROM_VARS,%d0
+        move.l  SYS_VARS,%d0
         cmp.l   #0xFF800000,%d0
         bcs.s   fk_done
         movea.l %d0,%a1
-        move.l  162(%a1),%d2                | ROM: status address
-        move.l  166(%a1),%d3                | ROM: data address
+        move.l  KBD_ST_OFF(%a1),%d2
+        move.l  KBD_DT_OFF(%a1),%d3
         cmp.l   #0x400000,%d2
         bcs.s   fk_done
         cmp.l   #0x1000000,%d2
@@ -422,64 +1181,36 @@ find_kbd:
         move.l  %d2,KBD_ST
         move.l  %d3,KBD_DT
 fk_done:
-        movem.l (%sp)+,%d0-%d3/%a0-%a1
+        | The keyboard controller arrives masked, and then reports nothing,
+        | not even the Reset key.  Unmask it.
+        movea.l KBD_ST,%a0                  | status and command share an address
+        moveq   #KBD_ENABLE,%d1
+        bsr     kbd_cmd
+        move.l  #100000,%d0
+fk_w2:  btst    #1,(%a0)                    | wait until it has taken the command
+        beq.s   fk_fl
+        subq.l  #1,%d0
+        bne.s   fk_w2
+fk_fl:  movea.l KBD_DT,%a1                  | drop anything already queued
+        moveq   #15,%d1
+fk_f1:  btst    #0,(%a0)
+        beq.s   fk_ret
+        move.b  (%a1),%d0
+        dbra    %d1,fk_f1
+fk_ret: movem.l (%sp)+,%d0-%d3/%a0-%a1
         rts
 
-dec16:                                      | D0.w unsigned -> decimal at (A1)+
-        movem.l %d1-%d2,-(%sp)
-        andi.l  #0xFFFF,%d0
-        moveq   #0,%d2
-d16_l:  divu.w  #10,%d0
-        swap    %d0
-        move.w  %d0,-(%sp)                  | remainder
-        addq.w  #1,%d2
-        clr.w   %d0
-        swap    %d0                         | quotient
-        tst.w   %d0
-        bne.s   d16_l
-d16_p:  move.w  (%sp)+,%d0
-        addi.b  #0x30,%d0
-        move.b  %d0,(%a1)+
-        subq.w  #1,%d2
-        bne.s   d16_p
-        movem.l (%sp)+,%d1-%d2
+| ---- 8041 command: A0 = status/command address, D1.b = command (uses D0) ----
+kbd_cmd:
+        move.l  #100000,%d0
+kc_w:   btst    #1,(%a0)                    | wait for input buffer empty
+        beq.s   kc_go
+        subq.l  #1,%d0
+        bne.s   kc_w
+kc_go:  move.b  %d1,(%a0)
         rts
 
-| ---- print to screen line D0 and to serial ----
-say:    bsr     rom_print
-say_ser:
-        movem.l %d0-%d2/%a0,-(%sp)
-        tst.l   SER_BASE
-        beq.s   sy_ret
-sy_lp:  move.b  (%a0)+,%d0
-        beq.s   sy_nl
-        bsr     ser_putc
-        bra.s   sy_lp
-sy_nl:  moveq   #13,%d0
-        bsr     ser_putc
-        moveq   #10,%d0
-        bsr     ser_putc
-sy_ret: movem.l (%sp)+,%d0-%d2/%a0
-        rts
-
-| ---- ROM console print: D0 = line, A0 = string (saves all regs) ----
-rom_print:
-        movem.l %d0-%d7/%a0-%a6,-(%sp)
-        move.b  #1,PRINT_FLAG
-        jsr     ROM_PRINT
-        clr.b   PRINT_FLAG
-        movem.l (%sp)+,%d0-%d7/%a0-%a6
-        rts
-
-| ---- fault-safe byte read: A0 = addr -> D0 = 0 ok / 1 fault, D1.b = value ----
-badaddr:
-        move.l  %sp,PROBE_SP
-        move.b  (%a0),%d1
-        clr.l   PROBE_SP
-        moveq   #0,%d0
-        rts
-
-| ---- find a DCA serial card (select code 9 first, then 0..31) and init it ----
+| ---- find a 98626/98644 serial card (select code 9 first, then 0..31), init it ----
 find_serial:
         movem.l %d2-%d3/%a0,-(%sp)
         moveq   #9,%d2
@@ -497,109 +1228,248 @@ fs_done:
         rts
 
 try_sc:                                     | D2 = select code; Z set on success
+        movem.l %d1/%d3/%a1,-(%sp)
         move.l  %d2,%d0
         swap    %d0
         clr.w   %d0
-        add.l   #DIO_BASE,%d0               | base = 0x600000 + sc*0x10000
+        add.l   #DIO_BASE,%d0
+        move.l  %d0,%d3                     | card base
         movea.l %d0,%a0
-        move.l  %d0,-(%sp)
-        lea     1(%a0),%a0
+        addq.l  #1,%a0                      | ID register
         bsr     badaddr
-        move.l  (%sp)+,%d3
         tst.l   %d0
-        bne.s   ts_no
+        bne     ts_no
+        move.b  %d1,%d0
+        andi.b  #0x7F,%d0                   | drop the "remote console" bit
         andi.b  #0x3F,%d1                   | ID 0x02/0x42/0x82/0xC2 = 98626/98644
         cmpi.b  #0x02,%d1
-        bne.s   ts_no
+        bne     ts_no
+        move.b  %d0,SER_ID
         movea.l %d3,%a0
         move.l  %d3,SER_BASE
         move.b  #0xFF,1(%a0)                | reset
         move.l  #2000,%d0
 ts_dl:  subq.l  #1,%d0
         bne.s   ts_dl
-        move.b  #0,3(%a0)                   | no interrupts
-        move.b  #0x80,0x17(%a0)             | DLAB
-        move.b  #16,0x11(%a0)               | 153600/9600
+        move.b  #0,3(%a0)                   | card interrupts off
+        move.b  #0x80,0x17(%a0)             | LCR: DLAB
+        move.b  #16,0x11(%a0)               | divisor 16 = 9600 baud
         move.b  #0,0x13(%a0)
         move.b  #0x03,0x17(%a0)             | 8N1
-        move.b  #0x07,0x15(%a0)             | FIFO on, reset, trigger 1
-        move.b  #0x03,0x19(%a0)             | DTR|RTS
+        move.b  #0x07,0x15(%a0)             | FIFO on and reset (if the UART has one)
+        move.b  #0x03,0x19(%a0)             | DTR | RTS
+        | Receive by interrupt, so characters are not lost while the test is busy
+        | (printing, error display).  Card level = 3 + bits 5:4 of its +3 register.
+        tst.b   0x15(%a0)                   | clear anything pending: IIR, LSR, data
+        tst.b   0x1B(%a0)
+        tst.b   0x11(%a0)
+        move.b  #0x01,0x13(%a0)             | IER: received data available
+        moveq   #0x30,%d0
+        and.b   3(%a0),%d0
+        lsr.b   #4,%d0
+        addq.b  #3,%d0                      | interrupt level 3..6
+        moveq   #24,%d1                     | autovector = 24 + level
+        add.l   %d0,%d1
+        lsl.l   #2,%d1
+        lea     vectors,%a1
+        move.l  #ser_isr,0(%a1,%d1.l)
+        subq.w  #1,%d0                      | run with mask = level - 1
+        lsl.w   #8,%d0
+        ori.w   #0x2000,%d0
+        move.w  %d0,SR_RUN
+        move.b  #0x80,3(%a0)                | card interrupt enable
+        movem.l (%sp)+,%d1/%d3/%a1
         moveq   #0,%d0                      | Z set
         rts
-ts_no:  moveq   #1,%d0                      | Z clear
+ts_no:  movem.l (%sp)+,%d1/%d3/%a1
+        moveq   #1,%d0                      | Z clear
         rts
 
-ser_putc:                                   | D0.b = char (preserves regs)
+ser_putc:                                   | D0.b = char (preserves regs); no-op without a card
         movem.l %d1-%d2/%a0,-(%sp)
+        tst.l   SER_BASE
+        beq.s   sp_ret
         movea.l SER_BASE,%a0
         move.l  #50000,%d2
-sp_w:   btst    #5,0x1B(%a0)                | LSR TXRDY
+sp_w:   btst    #5,0x1B(%a0)                | LSR: transmitter ready
         bne.s   sp_go
         subq.l  #1,%d2
         bne.s   sp_w
 sp_go:  move.b  %d0,0x11(%a0)
-        movem.l (%sp)+,%d1-%d2/%a0
+sp_ret: movem.l (%sp)+,%d1-%d2/%a0
         rts
 
-| ---- key polling: SPACE from serial or keyboard -> restart (preserves regs) ----
+| ---- input polling: serial space reboots, F (serial or keyboard) goes to full
+| mode; other input is discarded (preserves regs)
+| (the keyboard Reset key arrives as an NMI, see exc_nmi) ----
 poll_keys:
-        movem.l %d0-%d3/%a0,-(%sp)
-        addq.l  #1,POLLS
+        movem.l %d0-%d3/%a0-%a1,-(%sp)
         move.l  SER_BASE,%d0
         beq.s   pk_kbd
-        movea.l %d0,%a0
-        move.b  0x1B(%a0),%d2               | LSR
-        move.b  %d2,LSR_LAST
-        or.b    %d2,LSR_SEEN
-        btst    #0,%d2                      | RXRDY
+        cmpi.w  #0x2700,SR_RUN
+        beq.s   pk_poll
+pk_rx:  moveq   #0,%d0                      | interrupt mode: take from the ring
+        move.b  RX_TAIL,%d0
+        cmp.b   RX_HEAD,%d0
+        beq.s   pk_kbd
+        lea     RXBUF,%a0
+        move.b  0(%a0,%d0.w),%d1
+        addq.b  #1,%d0
+        andi.b  #RXMASK,%d0
+        move.b  %d0,RX_TAIL
+        bsr.s   pk_ch
+        bra.s   pk_rx
+pk_poll:
+        movea.l %d0,%a0                     | polled mode: read the UART
+        btst    #0,0x1B(%a0)                | LSR: data ready
         beq.s   pk_kbd
         move.b  0x11(%a0),%d1
-        cmpi.b  #0x20,%d1
-        beq.s   do_reboot
+        bsr.s   pk_ch
 pk_kbd:
-        moveq   #7,%d3                      | drain up to 8 pending keyboard bytes
-pk_nx:  movea.l KBD_ST,%a0
-        move.b  (%a0),%d2                   | status (no ready-bit gating on bit 0 alone)
-        move.b  %d2,KST_LAST
-        or.b    %d2,KST_SEEN
-        btst    #0,%d2
-        bne.s   pk_rd
-        btst    #7,%d2
+        moveq   #7,%d3                      | up to 8 pending keyboard bytes
+        movea.l KBD_ST,%a0
+        movea.l KBD_DT,%a1
+pk_nx:  move.b  (%a0),%d2                   | status
+        btst    #0,%d2                      | data ready
         beq.s   pk_done
-pk_rd:  movea.l KBD_DT,%a0
-        move.b  (%a0),%d1                   | data
-        move.b  %d2,HIL_ST
-        move.b  %d1,HIL_DT
-        bsr     show_key                    | update LAST KEY line right away
-        andi.b  #0xFE,%d1                   | HIL: bit0 = key up/down
-        cmpi.b  #KEY_SPACE,%d1
-        beq.s   do_reboot
-        dbra    %d3,pk_nx
+        move.b  (%a1),%d1
+        andi.b  #0xC0,%d2                   | bits 7:6 = 10: a key (not the knob)
+        cmpi.b  #0x80,%d2
+        bne.s   pk_nk
+        cmpi.b  #KEY_F,%d1
+        beq.s   go_full
+pk_nk:  dbra    %d3,pk_nx
 pk_done:
-        movem.l (%sp)+,%d0-%d3/%a0
+        movem.l (%sp)+,%d0-%d3/%a0-%a1
         rts
 
-do_reboot:                                  | same as a hardware reset: ROM reset vector
+pk_ch:                                      | D1.b = serial character
+        andi.b  #0x7F,%d1                   | drop a parity bit
+        cmpi.b  #0x20,%d1
+        beq     do_reboot
+        andi.b  #0x5F,%d1                   | 'f' or 'F'
+        cmpi.b  #0x46,%d1
+        beq.s   go_full
+        rts
+
+go_full:                                    | full mode, restart the sequence
+        move.b  #1,FULL
+        bra     restart
+
+| ---- show the address in A0 on the LEDs, then poll input (preserves regs) ----
+poll_led:
+        tst.l   ERRCNT                      | after an error the LEDs only show errors
+        bne     poll_keys
+        movem.l %d0-%d1,-(%sp)
+        move.l  %a0,%d0
+        sub.l   LED_BASE,%d0
+        moveq   #0,%d1
+        move.b  LED_SHIFT,%d1
+        lsr.l   %d1,%d0
+        cmpi.l  #255,%d0
+        bls.s   pl_ok
+        move.l  #255,%d0
+pl_ok:  move.b  %d0,%d1
+        bsr     led_set
+        movem.l (%sp)+,%d0-%d1
+        bra     poll_keys
+
+do_reboot:                                  | restart through the reset vector, like power-on
         move.w  #0x2700,%sr
-        lea     s_rebt,%a0
-        moveq   #L0+5,%d0
+        tst.l   SER_BASE                    | serial: start a fresh line
+        beq.s   rb_scr
+        moveq   #13,%d0
+        bsr     ser_putc
+        moveq   #10,%d0
+        bsr     ser_putc
+rb_scr: lea     s_rebt,%a0
+        tst.b   PRINT_FLAG                  | stopped inside the print routine:
+        beq.s   rb_say                      | don't re-enter it, serial only
+        bsr     say_ser
+        bra.s   rb_wt
+rb_say: moveq   #0,%d0
+        move.b  STAT_L,%d0
+        addq.w  #2,%d0                      | screen: a line of its own
         bsr     say
-        move.l  #0x40000,%d0
+rb_wt:  move.l  #0x40000,%d0
 rb_dl:  subq.l  #1,%d0
         bne.s   rb_dl
         moveq   #0,%d0
-        movec   %d0,%vbr                    | back to ROM vectors
+        movec   %d0,%vbr                    | back to the vectors at address 0
         reset
         suba.l  %a0,%a0
-        movea.l (%a0),%sp                   | ROM initial SP
-        movea.l 4(%a0),%a0                  | ROM initial PC
+        movea.l (%a0),%sp                   | initial SP
+        movea.l 4(%a0),%a0                  | initial PC
         jmp     (%a0)
 
-| ---- helpers ----
+| ================= output helpers =================
+
+| print A0 on the next start-up line (screen + serial), preserves regs
+sayl:
+        move.l  %d0,-(%sp)
+        moveq   #0,%d0
+        move.b  NEXTL,%d0
+        bsr     say
+        addq.b  #1,NEXTL
+        move.l  (%sp)+,%d0
+        rts
+
+| print to screen line D0 and to serial
+say:    bsr     con_print
+say_ser:
+        movem.l %d0-%d2/%a0,-(%sp)
+        tst.l   SER_BASE
+        beq.s   sy_ret
+sy_lp:  move.b  (%a0)+,%d0
+        beq.s   sy_nl
+        bsr     ser_putc
+        bra.s   sy_lp
+sy_nl:  moveq   #13,%d0
+        bsr     ser_putc
+        moveq   #10,%d0
+        bsr     ser_putc
+sy_ret: movem.l (%sp)+,%d0-%d2/%a0
+        rts
+
+| screen print: D0 = line, A0 = string (saves all regs)
+con_print:
+        movem.l %d0-%d7/%a0-%a6,-(%sp)
+        move.b  #1,PRINT_FLAG
+        jsr     SYS_PRINT
+        clr.b   PRINT_FLAG
+        movem.l (%sp)+,%d0-%d7/%a0-%a6
+        rts
+
 cpystr:                                     | copy (A0) -> (A1), A1 left at the NUL
         move.b  (%a0)+,(%a1)+
         bne.s   cpystr
         subq.l  #1,%a1
+        rts
+
+| D0 unsigned -> decimal at (A1)+ (uses D0)
+dec32:
+        movem.l %d1-%d3,-(%sp)
+        moveq   #0,%d3                      | digits pushed
+d32_l:  move.l  %d0,%d1                     | divide D0 by 10 in two 16-bit steps
+        clr.w   %d1
+        swap    %d1                         | high word
+        divu.w  #10,%d1                     | D1 = rem_hi : q_hi
+        move.l  %d1,%d2
+        move.w  %d0,%d1                     | rem_hi : low word
+        divu.w  #10,%d1                     | D1 = digit : q_lo
+        swap    %d2                         | D2 = q_hi : rem_hi
+        move.w  %d1,%d2                     | D2 = q_hi : q_lo
+        swap    %d1
+        move.w  %d1,-(%sp)                  | digit
+        addq.w  #1,%d3
+        move.l  %d2,%d0
+        bne.s   d32_l
+d32_p:  move.w  (%sp)+,%d0
+        addi.b  #0x30,%d0
+        move.b  %d0,(%a1)+
+        subq.w  #1,%d3
+        bne.s   d32_p
+        movem.l (%sp)+,%d1-%d3
         rts
 
 hex32:                                      | D0 -> 8 hex chars at (A1)+
@@ -644,14 +1514,78 @@ probe_led:                                  | fault-safe first LED write (all li
         move.b  #1,LED_OK
         rts
 
-delay:
-        move.l  #BLINK_CNT,%d2
-dl_tick:
-        subq.l  #1,%d2
-        bne.s   dl_tick
+| ---- fault-safe reads: A0 = address -> D0 = 0 ok / 1 fault ----
+badaddr:                                    | byte; value in D1.b
+        move.l  %sp,PROBE_SP
+        move.b  (%a0),%d1
+        clr.l   PROBE_SP
+        moveq   #0,%d0
         rts
 
-| ---- exceptions (68010 frame: SR @0, PC @2, fault addr @10 for bus/addr error) ----
+badaddr_w:                                  | word
+        move.l  %sp,PROBE_SP
+        tst.w   (%a0)
+        clr.l   PROBE_SP
+        moveq   #0,%d0
+        rts
+
+| ================= exceptions =================
+| 68010 frame: SR @0, PC @2, fault address @10 for bus/address errors
+
+| level 7 NMI: the keyboard Reset key reboots; the controller's handshake
+| timer and anything else is acknowledged and ignored
+exc_nmi:
+        movem.l %d0-%d1/%a0,-(%sp)
+        btst    #3,SYSFLAG                  | no keyboard: not ours
+        bne.s   nm_ret
+        btst    #2,INT_HPIBST               | did the keyboard raise it?
+        beq.s   nm_ret
+        movea.l KBD_ST,%a0
+        btst    #2,(%a0)                    | set = handshake timer, not Reset
+        bne.s   nm_fhs
+        moveq   #KBD_MASKALL,%d1
+        bsr     kbd_cmd
+        move.l  #KBD_CLRRST,%d1             | clear Reset, twice to be sure
+        bsr     kbd_cmd
+        bsr     kbd_cmd
+        bra     do_reboot
+nm_fhs: move.b  #KBD_CLRRST,(%a0)
+        move.l  #100000,%d0
+nm_w:   btst    #2,INT_HPIBST               | wait for the NMI to go away
+        beq.s   nm_ret
+        subq.l  #1,%d0
+        bne.s   nm_w
+nm_ret: movem.l (%sp)+,%d0-%d1/%a0
+        rte
+
+| serial receive interrupt: move every waiting character into the ring
+ser_isr:
+        movem.l %d0-%d1/%a0-%a1,-(%sp)
+        movea.l SER_BASE,%a0
+        btst    #0,0x1B(%a0)                | LSR: data ready?
+        bne.s   si_lp
+        addq.l  #1,SPURIOUS                 | someone else at this level: if it keeps
+        cmpi.l  #10000,SPURIOUS             | on, give up and poll instead
+        bcs.s   si_ret
+        clr.b   3(%a0)                      | card interrupts off
+        move.w  #0x2700,SR_RUN
+        ori.w   #0x0700,16(%sp)             | return with interrupts masked
+        bra.s   si_ret
+si_lp:  move.b  0x11(%a0),%d1
+        moveq   #0,%d0
+        move.b  RX_HEAD,%d0
+        lea     RXBUF,%a1
+        move.b  %d1,0(%a1,%d0.w)
+        addq.b  #1,%d0
+        andi.b  #RXMASK,%d0
+        cmp.b   RX_TAIL,%d0
+        beq.s   si_nx                       | ring full: drop it
+        move.b  %d0,RX_HEAD
+si_nx:  btst    #0,0x1B(%a0)
+        bne.s   si_lp
+si_ret: movem.l (%sp)+,%d0-%d1/%a0-%a1
+        rte
+
 exc_bus:
         move.l  PROBE_SP,%d0
         beq.s   eb_real
@@ -674,7 +1608,7 @@ exc_common:
         move.l  2(%sp),%d5
         move.l  10(%sp),%d6
         movea.l %a0,%a3
-        tst.b   PRINT_FLAG                  | fault inside ROM print: don't recurse
+        tst.b   PRINT_FLAG                  | fault inside the print routine: don't recurse
         bne.s   ex_blink
         lea     BUF,%a1
         lea     s_exc,%a0
@@ -691,45 +1625,111 @@ exc_common:
         bsr     hex32
         clr.b   (%a1)
         lea     BUF,%a0
-        moveq   #L0+7,%d0
+        moveq   #0,%d0
+        move.b  STAT_L,%d0
+        addq.w  #3,%d0
         bsr     say
 ex_blink:
         moveq   #-1,%d1
         bsr     led_set
-        bsr     delay
+        move.l  #0x30000,%d2
+ex_d1:  subq.l  #1,%d2
+        bne.s   ex_d1
         moveq   #0,%d1
         bsr     led_set
-        bsr     delay
-        bsr     poll_keys                   | SPACE still reboots
+        move.l  #0x30000,%d2
+ex_d2:  subq.l  #1,%d2
+        bne.s   ex_d2
+        bsr     poll_keys                   | serial space still reboots
         bra.s   ex_blink
 
-| ---- strings ----
-s_banner: .asciz "HP310 Memory Test - press SPACE to reboot"
-s_ledbad: .asciz "LED WRITE FAULTED (LED address wrong?)"
-s_serok:  .asciz "SERIAL OK 9600 8N1"
-s_sernone:.asciz "NO SERIAL CARD FOUND"
-s_rebt:  .asciz "SPACE - REBOOTING"
-s_dg:    .asciz "POLLS "
-s_dg2:   .asciz " SER LSR last/seen "
-s_dg3:   .asciz " KBD ST last/seen "
-s_mem:    .asciz "MEMORY "
-s_kb:     .asciz " KB  BASE="
-s_test:   .asciz "  TEST FROM "
-s_kbd:    .asciz "  KBD="
-s_cyc:    .asciz "CYCLE "
-s_p:      .asciz " PASS "
-s_seg:    .asciz "/8 SEG "
-s_noerr:  .asciz "NO ERRORS"
-s_errs:   .asciz "ERRORS "
-s_a:      .asciz " A="
-s_e:      .asciz " E="
-s_g:      .asciz " G="
-s_key:    .asciz "LAST KEY (ST DT) "
-s_exc:    .asciz "EXC "
-s_ebus:   .asciz "BUSERR"
-s_eaddr:  .asciz "ADDRERR"
-s_eill:   .asciz "ILLEGAL"
-s_eoth:   .asciz "OTHER"
-s_pc:     .asciz " PC="
-s_fa:     .asciz " FA="
+| ================= strings =================
+s_banner: .asciz "HP 9000/310 Memory Test - F: full test, Reset: reboot"
+s_cpu:    .asciz "CPU: MC680"
+s_dma:    .asciz "   DMA: "
+s_dmaa:   .asciz "HP98620A"
+s_dmab:   .asciz "HP98620B"
+s_none:   .asciz "none"
+s_disp:   .asciz "Display: "
+s_col80:  .asciz "80 columns"
+s_col50:  .asciz "50 columns"
+s_hires:  .asciz ", high-resolution CRT"
+s_kbd:    .asciz "   Keyboard: "
+s_kbdstd: .asciz "98203 style"
+s_kbditf: .asciz "ITF"
+s_sc:     .asciz "I/O: "
+s_sccont: .asciz "     "
+s_ihpib:  .asciz "7 HP-IB"
+s_id:     .asciz "ID "
+s_ser:    .asciz "Serial: "
+s_sergen: .asciz "DCA"
+s_serfmt: .asciz ", 9600 8N1"
+s_mem:    .asciz "Memory: "
+s_kb:     .asciz " KB at "
+s_test:   .asciz ", testing from "
+s_quick:  .asciz "Quick test  "
+s_full:   .asciz "Full test  "
+s_cyc:    .asciz "Cycle "
+s_tst:    .asciz "  Test "
+s_wait:   .asciz "  wait "
+s_secs:   .asciz " s"
+s_noerr:  .asciz "No errors"
+s_errs:   .asciz "Errors: "
+s_last:   .asciz "  Last: test "
+s_at:     .asciz " at "
+s_exp:    .asciz " expected "
+s_got:    .asciz " got "
+s_rebt:   .asciz "Rebooting"
+s_exc:    .asciz "Exception: "
+s_ebus:   .asciz "bus error"
+s_eaddr:  .asciz "address error"
+s_eill:   .asciz "illegal instruction"
+s_eoth:   .asciz "other"
+s_pc:     .asciz "  PC "
+s_fa:     .asciz "  address "
+
+n_t0:     .asciz "Address test, walking ones"
+n_t1:     .asciz "Address test, own address"
+n_t2:     .asciz "Moving inversions, ones & zeros"
+n_t3:     .asciz "Moving inversions, 8-bit pattern"
+n_t4:     .asciz "Moving inversions, random pattern"
+n_t5:     .asciz "Block move, 64 moves"
+n_t6:     .asciz "Random number sequence"
+n_t7:     .asciz "Modulo 20, random pattern"
+n_t8:     .asciz "Bit fade test, 2 patterns"
+n_t9:     .asciz "Hammer test"
+
+| DIO card IDs and names (ID byte, name; 0 ends the table)
+cardtab:
+        .byte   1
+        .asciz  "HP98624"                   | HP-IB
+        .byte   2
+        .asciz  "HP98626"                   | serial
+        .byte   0x42
+        .asciz  "HP98644"                   | low-cost serial
+        .byte   3
+        .asciz  "HP98622"                   | GPIO
+        .byte   4
+        .asciz  "HP98623"                   | BCD
+        .byte   5
+        .asciz  "HP98642"                   | MUX
+        .byte   8
+        .asciz  "HP98625"                   | disc HP-IB
+        .byte   18
+        .asciz  "HP98640"                   | ADC
+        .byte   20
+        .asciz  "HP98628"                   | datacom
+        .byte   0x15
+        .asciz  "HP98643"                   | LAN
+        .byte   22
+        .asciz  "HP98695"                   | 3270 emulator
+        .byte   27
+        .asciz  "HP98253"                   | EPROM programmer
+        .byte   28
+        .asciz  "HP98627"                   | color graphics
+        .byte   29
+        .asciz  "HP98633"                   | multiprogrammer
+        .byte   30
+        .asciz  "HP98259"                   | bubble memory
+        .byte   0
         .balign 2

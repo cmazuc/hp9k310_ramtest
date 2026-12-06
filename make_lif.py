@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-# Builds an HP300 boot-ROM LIF image, same layout as NetBSD hp300 mkboot.
+# Builds a LIF boot image: volume header, one-entry directory, then the code
+# preceded by its load address and length.
 import struct, sys, time
 
 if len(sys.argv) != 4:
