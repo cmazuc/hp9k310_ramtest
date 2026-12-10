@@ -19,9 +19,11 @@ Boot the 310 from the network and pick `SYS_RTEST` from the boot ROM's menu.
 ## How it works
 
 - **Loading:** the boot ROM loads the image at `0xFFF80000`. The program then copies itself to just below `0xFFFFF000` and runs from there. The Makefile works out that address from the program's size.
-- **What gets tested:** one range, from the lowest free RAM up to the start of the program.
-- **What doesn't:** the program itself (code, variables and stack, about 8 KB), and the boot ROM's system area at `0xFFFFF000` and above.
-- **Start-up report:** shows the CPU, display, I/O cards and serial port. The Memory line shows the RAM size and the tested range, and the Program line shows the range the program occupies.
+- **What gets tested:** from the lowest free RAM up to the start of the program. When the boot ROM's own RAM test fails, the ROM moves the bottom of memory to just above the failure (rounded up to 64 KB) and leaves everything below out, so the bad RAM would never be tested. The program finds the real bottom by reading down in 256 KB steps until a bus error, and tests that lower range too. The start-up report says when this happens, with `Boot ROM marked FFC00000-FFE7FFFF as bad`. Each test then runs over the lower range first, and the status line shows `segment 1/2` or `segment 2/2`.
+- **Parity:** if the RAM has parity, the program turns parity checking on. Nothing is shown unless a parity error happens. A parity error raises the level 7 interrupt. The program charges it to the board holding the address in the test's A0 register when it happened. That's where the test was reading, give or take a few bytes, so the board is very likely right but there is no bit or exact address.
+- **What doesn't:** the program itself (code, variables and stack, about 7 KB; the code that only runs at start-up, about 2 KB, is tested once start-up is over), and the boot ROM's system area at `0xFFFFF000` and above.
+- **Clock:** the bottom line shows the battery-backed clock's date and time, updated every half second. Serial lines start with the date and time. If the clock answers but doesn't hold a valid time at start-up, the program sets it to 1970-01-01 00:00:00 (24-hour).
+- **Start-up report:** shows the CPU, display, I/O cards and serial port. The Memory line shows the RAM size and the tested ranges, and the Program line shows the range the program occupies after start-up. It ends with `CRC OK`, or `CRC BAD: read X expected Y`: at start-up the program reads back its own copy and checks it against a CRC-32 the Makefile stores in the image. A bad CRC means the copy in RAM differs from what was built, for example because the RAM the program sits in is faulty; the tests still run. After every cycle the program checks again, over the part that stays (from the end of the start-up code up): if that has changed since start-up, the Program line is replaced with `Program CRC BAD in cycle N: read X expected Y`, which also goes to serial.
 
 ### Modes
 
@@ -39,16 +41,20 @@ Press **Reset** on the keyboard, or send a **space** on the serial line.
 The screen shows the start-up report, then these lines:
 
 ```
-Cycle N  Test T/N [name]  step S/N
-No errors | Errors: N  Last: T at ADDRESS expected X got Y
-Bad bits: BLOCK w0:D3,D7 w2:D4 ...
-Exc: ...
+Cycle N  Test T/N [name]  step S/N  segment R/2
+Board FFDFFFFF w0:D3,D7 w2:all
+Board FFEFFFFF w2:D4
+Error 1071 at FFE3CDAC expected FFE3CDAC got 7FE3CDAC
+Error 1072 at FFE3CDBC expected FFE3CDBC got 7FE3CDBC
+... down to the line above the clock
 ```
 
-- **Serial:** if a 98626 or 98644 serial card is present, output also goes there at 9600 8N1. Serial gets a new line only when something changes: a new test or step, a new error count, or new bad bits.
-- **Bad bits:** for each 128 KB block that has had errors, this line lists every data bit that has ever failed. `w0` is the 16-bit word at a long's address, which is bits 31-16 of the values shown. `w2` is the word 2 bytes above it, bits 15-0. `Dn` is the bit within that word. Together, the block and bit narrow a fault down to one bank and one data line, which you can map to a chip using the board layout.
+- **Error lines:** under the board lines, down to the line above the clock, the latest data errors, one a line: the error's number, its address, what was written and what was read. They fill the space from the top, then scroll, with the newest at the bottom; the number on the last line is the total so far. The screen keeps the last 16 and redraws them at most once a second, because the boot ROM draws text slowly; in a burst the lines jump ahead. `No errors` until the first. The board lines always leave at least 2 lines for them. Parity errors aren't counted or listed: a board that has had only parity errors still gets a board line, with no bits on it. An exception or `Rebooting` takes the last line.
+- **Stack:** the program checks its stack use twice a second. If it ever reaches 384 of its 512 bytes, the clock line ends, flush right, with `WARNING: stack B/512` (the most used, in bytes), and the first warning also goes to serial.
+- **Serial:** if a 98626 or 98644 serial card is present, output also goes there at 9600 8N1. Serial gets a new line only when something changes: a new test, range or step, the latest error when the count has changed (at most once a second, with the screen's error lines, so a burst of errors shows as a jump in the count), or new bad bits or a board's first parity error.
+- **Failing boards:** each 1 MB of RAM that has had errors gets a line, named by its top address, the way HP's troubleshooting guide names RAM boards. The line lists every data bit that has ever failed in it. `w0` is the 16-bit word at a long's address, which is bits 31-16 of the values shown. `w2` is the word 2 bytes above it, bits 15-0. `Dn` is the bit within that word, and `all` means all 16. A megabyte with only parity errors gets a line with no bits. A long list continues on the next line, indented; board lines can use the screen down to 2 lines above the clock line, and ` ...` cuts off the rest only when they are all used. Together, the address and bit narrow a fault down to one board and one data line, which you can map to a chip using the board layout.
 - **LEDs before any error:** they show progress through the RAM.
-- **LEDs after an error:** they cycle through the failed addresses (up to 16), one byte a second: bits 7-0, then 15-8, then 23-16, then dark. When a new address fails for the first time, the test pauses while that address is shown once.
+- **LEDs after an error:** they cycle through the failed addresses (up to 16), one byte a second: bits 7-0, then 15-8, then 23-16, then dark. The test doesn't stop for them.
 
 ## The tests
 
@@ -65,7 +71,7 @@ Exc: ...
 
 ## Exceptions
 
-If the CPU takes an unexpected exception, the program stops and shows it under the bad-bits line, and the LEDs blink. Exceptions include a bus error, an address error, an illegal instruction, or the stack overflowing its 1 KB. The address of the failing instruction (PC) is shown, plus the fault address for bus and address errors. A space on the serial line still reboots.
+If the CPU takes an unexpected exception, the program stops and shows it on the line above the clock, and the LEDs blink. Exceptions include a bus error, an address error, an illegal instruction, or the stack overflowing its 512 bytes. The address of the failing instruction (PC) is shown, plus the fault address for bus and address errors. A space on the serial line still reboots.
 
 ## Files
 
