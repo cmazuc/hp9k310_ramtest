@@ -2,6 +2,10 @@
 
 This is a bare-metal RAM test for the HP 9000/310 (MC68010). The machine boots it over the network from `rbootd`. It runs straight on the hardware, with no operating system. It tests all free RAM in a loop forever and reports errors on the screen, on a serial terminal and on the front-panel LEDs.
 
+[![The screen while testing a card with a bad D15](example_screen.png)](example_screen.mp4)
+
+The screen while testing a 4 MB machine with a bad bit, D15, on one 1 MB board ([video](example_screen.mp4), 4x speed). It's rebuilt from a real serial log; error lines the log doesn't list are filled in along the board's pattern.
+
 ## Building and booting
 
 Build tools:
@@ -78,6 +82,8 @@ If the CPU takes an unexpected exception, the program stops and shows it on the 
 - `ramtest.s`: the program (GNU as, 68010)
 - `make_lif.py`: wraps the binary in a LIF boot image
 - `Makefile`: builds the image, placing the program at the top of RAM
+- `crc_patch.py`: stores the image's CRC-32 in it, for the program's self-check
+- `example_screen.png`, `example_screen.mp4`: the screen while testing a failing board
 
 ## License
 
