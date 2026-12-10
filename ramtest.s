@@ -90,7 +90,7 @@
 
 | ---- variables (inside the image, never tested; code must stay below VARS) ----
         .equ    VARS,        code_end       | right after the code
-        .equ    VARS_SIZE,   0x244+ELOG_N*12
+        .equ    VARS_SIZE,   0x23C+ELOG_N*12
         .equ    PROBE_SP,    VARS+0x00      | long: SP to unwind to if a probe faults
         .equ    SEG_S,       VARS+0x04      | long: start of the range being tested
         .equ    SEG_E,       VARS+0x08      | long: its end
@@ -102,6 +102,7 @@
         .equ    CYCLE,       VARS+0x14      | long: completed cycles
         .equ    ERRCNT,      VARS+0x18      | long
         .equ    RPTR,        VARS+0x1C      | long: next entry in RANGES
+        .equ    CRC_BAD,     VARS+0x20      | long: the last CRC mismatch reported
         .equ    PAR_OK,      VARS+0x24      | byte: parity is being checked
         .equ    EL_LINE,     VARS+0x25      | byte: first error line when last drawn; -1 redraw
         .equ    CLK_MSG,     VARS+0x26      | word: why there's no clock (a string, sign-extended)
@@ -160,11 +161,11 @@
         .equ    EL_DRAWN,    VARS+0x22C     | long: ERRCNT when the error lines were drawn
         .equ    EL_T0,       VARS+0x230     | long: CLOCK then
         .equ    BB_NEXT,     VARS+0x234     | byte: line after the board lines as last drawn
-        .equ    STK_WARNED,  VARS+0x238     | byte: the stack warning went to serial
         .equ    PROG_L,      VARS+0x235     | byte: screen line of the Program line
-        .equ    RUN_CRC,     VARS+0x23C     | long: CRC of boot_end..img_crc after start-up
-        .equ    CRC_BAD,     VARS+0x240     | long: the last mismatch reported
-        .equ    ELOG,        VARS+0x244     | ELOG_N x (address, expected, read): the latest
+        .equ    STOPPED,     VARS+0x236     | byte: stopped by an exception (F ignored)
+        .equ    STK_WARNED,  VARS+0x237     | byte: the stack warning went to serial
+        .equ    RUN_CRC,     VARS+0x238     | long: CRC of boot_end..img_crc after start-up
+        .equ    ELOG,        VARS+0x23C     | ELOG_N x (address, expected, read): the latest
                                             | errors, error n in entry (n-1) mod ELOG_N
 
         .macro  LEDW reg                    | logical value in \reg (1 = lit), destroys \reg
@@ -198,11 +199,11 @@
         .endm
 
 | Compare (A0) with D1; record an error if different.  Uses D2.
-        .macro  CHECK
+        .macro  CHECK r=note_err
         move.l  (%a0),%d2
         cmp.l   %d1,%d2
         beq.s   8f
-        bsr     note_err
+        bsr     \r
 8:
         .endm
 
@@ -289,6 +290,7 @@ bn_sp:  move.b  #0x20,(%a1)+
         bsr     cpystr
 bn_pr:
         lea     BUF,%a0
+        bsr     cut                         | (50 columns: the banner is longer)
         moveq   #L0,%d0
         bsr     con_print
         move.l  #vectors,%d0
@@ -336,8 +338,11 @@ lr_ok:  move.l  %d0,HI_S
         | out.  Find the real bottom: probe down in RAM_STEP blocks ----
         move.l  SVB,%d2
         bne.s   lo_sv
-        move.l  %d0,%d2                     | pointer not valid: no lower range
-lo_sv:  move.l  %d2,LO_S
+        move.l  %d0,LO_S                    | pointer not valid: no lower range
+        move.l  %d0,LO_E                    | (where the ROM's variables are is
+        bra.s   lo_end                      | unknown)
+lo_sv:  andi.w  #0xFFFC,%d2                 | a whole number of longs below them
+        move.l  %d2,LO_S
         move.l  %d2,LO_E
         andi.l  #-RAM_STEP,%d2
 lo_dn:  cmp.l   #RAM_MIN,%d2
@@ -782,7 +787,7 @@ tm_init:
         move.b  #0xFF,PTM_T3L
         bsr     tm_read
         move.w  %d0,%d2
-        move.l  #ONE_SEC/32,%d0             | 1/32 s, the same loop as one_sec
+        move.l  #ONE_SEC/32,%d0             | 1/32 s of the delay loop
         bsr     delay
         bsr     tm_read
         sub.w   %d0,%d2
@@ -913,8 +918,11 @@ vectors:
         .long   exc_bus                     | 2
         .long   exc_addr                    | 3
         .long   exc_ill                     | 4
-        .rept   26                          | 5..30
+        .rept   20                          | 5..24
         .long   exc_other
+        .endr
+        .rept   6                           | 25..30: interrupt levels 1-6 (the
+        .long   irq_oth                     | serial card's is set to ser_isr)
         .endr
         .long   exc_nmi                     | 31: level 7 autovector (NMI)
         .rept   32                          | 32..63
@@ -1033,7 +1041,7 @@ note_err:
         cmp.l   %d0,%d3
         beq.s   ne_bb
         move.l  %d3,(%a1)
-        move.b  #1,BB_DIRTY
+        addq.b  #1,BB_DIRTY                 | (counted: see bb_show)
 ne_bb:  movem.l (%sp)+,%d0/%d3/%a1
         move.b  #1,ERR_DIRTY
         bsr     err_due                     | a failing chip mustn't print for every error
@@ -1233,7 +1241,8 @@ rs_c2:  RND     %d5,%d3
 
 | block move: the first half A gets shifting patterns inverted every 8 bytes,
 | the second half B their complement; A and B are copied over each other 64
-| times (32-byte MOVEM blocks), ending with B -> A, then both are checked.
+| times (32-byte MOVEM blocks), ending with B -> A, then both are checked;
+| bm_err keeps a copied error from counting against a good board.
 bm_fill:                                    | A0 = start, D7 = 0 or -1 (invert)
         movea.l %a0,%a2
         adda.l  BM_LEN,%a2
@@ -1256,19 +1265,49 @@ bm_check:                                   | A0 = start
         adda.l  BM_LEN,%a2
         moveq   #1,%d5
 bk_lp:  move.l  %d5,%d1
-        CHECK
+        CHECK bm_err
         addq.l  #4,%a0
-        CHECK
+        CHECK bm_err
         addq.l  #4,%a0
         not.l   %d1
-        CHECK
+        CHECK bm_err
         addq.l  #4,%a0
-        CHECK
+        CHECK bm_err
         addq.l  #4,%a0
         rol.l   #1,%d5
         POLL
         cmpa.l  %a2,%a0
         bcs.s   bk_lp
+        rts
+
+| ---- a miscompare in the block move check.  The copies carry a bad cell's
+| value to the same offset in the other half (the twin), so:
+|   twin right: this cell's own error, counted;
+|   twin wrong too: this cell is written again and read back; still wrong:
+|     counted, with the bits it gets wrong on its own;
+|   else the twin likewise; still wrong: the twin's own check counts it;
+|   else neither fails on a single write: a fault that needs the copying,
+|     counted here, as read.
+| A0 = address, D1 = expected, D2 = read (preserves the others) ----
+bm_err: move.l  %a1,-(%sp)
+        movea.l %a0,%a1                     | the twin
+        suba.l  BM_LEN,%a1
+        cmpa.l  %a6,%a0
+        bcc.s   be_tw
+        adda.l  BM_LEN,%a1
+        adda.l  BM_LEN,%a1
+be_tw:  cmp.l   (%a1),%d1
+        beq.s   be_bad
+        move.l  %d1,(%a0)
+        cmp.l   (%a0),%d1
+        beq.s   be_cp
+        move.l  (%a0),%d2
+        bra.s   be_bad
+be_cp:  move.l  %d1,(%a1)
+        cmp.l   (%a1),%d1
+        bne.s   be_ret
+be_bad: bsr     note_err
+be_ret: movea.l (%sp)+,%a1
         rts
 
 bm_seg:
@@ -1324,11 +1363,11 @@ hm_blk: cmpi.l  #HAM_DIST,%d6
         move.l  %a3,%d0
         add.l   #HAM_DIST,%d0
         movea.l %d0,%a1
+        movea.l %a3,%a0                     | (a parity NMI goes by A0's board)
         move.w  #HAM_COUNT-1,%d3
 hm_lp:  tst.l   (%a3)
         tst.l   (%a1)
         dbra    %d3,hm_lp
-        movea.l %a3,%a0
         bsr     poll_led
         sub.l   #2*HAM_DIST,%d6
         bls.s   hm_chk
@@ -1414,18 +1453,6 @@ one_step:
         moveq   #1,%d0
         bra     set_step
 
-| ---- about one second, then poll input ----
-one_sec:                                    | in 32 slices, keeping CLOCK up to date
-        move.l  %d1,-(%sp)
-        moveq   #31,%d1
-os_sl:  move.l  #ONE_SEC/32,%d0
-        bsr     delay
-        bsr     clk_upd
-        bsr     clk_tick
-        dbra    %d1,os_sl
-        move.l  (%sp)+,%d1
-        bra     poll_keys
-
 | ================= status display =================
 | Line STAT_L:         Cycle N  Test T/N [name]  step S/N
 | Lines after it:      Board ... (bb_show), once there are errors
@@ -1501,6 +1528,9 @@ ss_st:  clr.b   (%a1)
         moveq   #0,%d0
         bsr     stat_pad
 ss_2p:  moveq   #1,%d7                      | boards under the status line,
+        bsr     msg_line                    | if there is room for one and 2
+        cmpi.w  #3,%d0                      | error lines,
+        blt.s   ss_el
         move.l  ERRCNT,%d0                  | once there are errors: redrawn
         or.l    PBTAB,%d0                   | when they gain bits, or after
         or.l    PBTAB+4,%d0                 | restart cleared them
@@ -1554,6 +1584,8 @@ es_go:  move.l  CLOCK,EL_T0
 es_ns:
         bsr     msg_line
         move.w  %d0,%d6                     | the last line
+        cmp.w   %d6,%d7
+        bhi.s   es_ret                      | no room
         sub.w   %d7,%d0
         addq.w  #1,%d0                      | lines
         moveq   #ELOG_N,%d1                 | errors to show: as many as are
@@ -1590,7 +1622,8 @@ es_pr:  clr.b   (%a1)
         beq.s   es_np
         bsr     stat_pad
         bra.s   es_nx
-es_np:  bsr     stat_print
+es_np:  bsr     cut
+        bsr     stat_print
 es_nx:  addq.w  #1,%d7
         cmp.w   %d6,%d7
         bls.s   es_lp
@@ -1642,30 +1675,37 @@ crc_chk:
         clr.b   (%a1)
         lea     BUF,%a0
         bsr     say_ser
-        bsr     pad
         moveq   #0,%d0
         move.b  PROG_L,%d0
+        cmp.b   STAT_L,%d0                  | (left off a short screen)
+        bcc.s   cc_ret
+        bsr     pad
         bsr     con_print
 cc_ret: rts
 
 | ---- "Error N at A expected E got G" for error D0 (from 1; one of the
 | last ELOG_N), at (A1)+ (uses D0/A0) ----
 err_fmt:
-        movem.l %d1-%d2/%a2,-(%sp)
+        movem.l %d1-%d2/%a2-%a3,-(%sp)
         move.l  %d0,%d1
         subq.l  #1,%d1
         andi.w  #ELOG_N-1,%d1
         mulu    #12,%d1
         lea     ELOG,%a2
         adda.w  %d1,%a2
-        lea     s_err1,%a0
-        bsr     cpystr
+        lea     s_err1,%a0                  | 50 columns: "Err N at A exp E got G"
+        lea     s_exp,%a3
+        cmpi.w  #49,SCRW
+        bhi.s   ef_l
+        lea     s_err1s,%a0
+        lea     s_exps,%a3
+ef_l:   bsr     cpystr
         bsr     dec32
         lea     s_at,%a0
         bsr     cpystr
         move.l  (%a2)+,%d0
         bsr     hex32
-        lea     s_exp,%a0
+        movea.l %a3,%a0
         bsr     cpystr
         move.l  (%a2)+,%d0
         bsr     hex32
@@ -1674,7 +1714,7 @@ err_fmt:
         move.l  (%a2),%d0
         bsr     hex32
         clr.b   (%a1)
-        movem.l (%sp)+,%d1-%d2/%a2
+        movem.l (%sp)+,%d1-%d2/%a2-%a3
         rts
 
 | ---- "Board FFDFFFFF w0:D3,D7 w2:all" for each 1 MB with errors, on
@@ -1686,7 +1726,11 @@ err_fmt:
 | indented; only when every line is used is the rest cut off with " ...".
 | Serial gets each line when bits were added (preserves regs). ----
 bb_show:
-        movem.l %d0-%d6/%a0-%a3,-(%sp)
+        movem.l %d0-%d6/%a0-%a4,-(%sp)
+        moveq   #0,%d0                      | new bits since last time: A4.  Taken
+        move.b  BB_DIRTY,%d0                | off rather than cleared, so a parity
+        sub.b   %d0,BB_DIRTY                | NMI meanwhile still counts next time
+        movea.l %d0,%a4
         lea     BUF2,%a1
         movea.l %a1,%a2                     | line start, for the length limit
         lea     BBTAB,%a3
@@ -1756,8 +1800,7 @@ bf_more:
         lea     s_more,%a0
         bsr     cpystr
 bf_end: bsr.w   bf_out
-        clr.b   BB_DIRTY
-        movem.l (%sp)+,%d0-%d6/%a0-%a3
+        movem.l (%sp)+,%d0-%d6/%a0-%a4
         rts
 
 bf_wh:  move.b  #0x20,(%a1)+                | " w0:" / " w2:", D3 = '0' / '2'
@@ -1795,7 +1838,7 @@ br_full:
 bf_out: clr.b   (%a1)
         movem.l %d0/%a0,-(%sp)
         lea     BUF2,%a0
-        tst.b   BB_DIRTY
+        cmpa.w  #0,%a4
         beq.s   bo_scr
         bsr     say_ser
 bo_scr: move.w  %d7,%d0
@@ -1806,8 +1849,8 @@ bo_scr: move.w  %d7,%d0
         addq.w  #1,%d7
         rts
 
-| D0.w = the exception line, from STAT_L: the line above the clock, but at
-| least the one under the first bad-bits line (preserves other regs)
+| D0.w = the exception line, from STAT_L: the line above the clock (at least
+| the line under the status line) (preserves other regs)
 msg_line:
         move.l  %d1,-(%sp)
         moveq   #-1,%d0
@@ -1816,7 +1859,7 @@ msg_line:
         add.w   %d1,%d0
         move.b  STAT_L,%d1
         sub.w   %d1,%d0
-        moveq   #3,%d1                      | a board line and 2 error lines
+        moveq   #1,%d1
         cmp.w   %d1,%d0
         bge.s   ml_ok
         move.w  %d1,%d0
@@ -1826,18 +1869,23 @@ ml_ok:  move.l  (%sp)+,%d1
 | pad the string ending at A1 (buffer A0) with spaces to SCRW, so a shorter line
 | fully replaces a longer one on screen; a longer one is cut so it can't wrap
 | onto the next line (serial gets the whole line before this)
-pad:    move.l  %d0,-(%sp)
-        move.w  SCRW,%d0
-        lea     0(%a0,%d0.w),%a2
-        move.l  (%sp)+,%d0
-        cmpa.l  %a2,%a1
-        bls.s   pd_lp
-        movea.l %a2,%a1
+pad:    bsr.s   cut
 pd_lp:  cmpa.l  %a2,%a1
         bcc.s   pd_e
         move.b  #0x20,(%a1)+
         bra.s   pd_lp
 pd_e:   clr.b   (%a1)
+        rts
+
+| cut the string ending at A1 (buffer A0) at SCRW; A2 = A0 + SCRW
+cut:    move.l  %d0,-(%sp)
+        move.w  SCRW,%d0
+        lea     0(%a0,%d0.w),%a2
+        move.l  (%sp)+,%d0
+        cmpa.l  %a2,%a1
+        bls.s   cu_e
+        movea.l %a2,%a1
+cu_e:   clr.b   (%a1)
         rts
 
 | ---- every half second (see led_tick), redraw the clock line (preserves regs) ----
@@ -2167,7 +2215,9 @@ pk_nx:  move.b  (%a0),%d2                   | status
         cmpi.b  #0x80,%d2
         bne.s   pk_nk
         cmpi.b  #KEY_F,%d1
-        beq.s   go_full
+        bne.s   pk_nk
+        tst.b   STOPPED                     | stopped by an exception: only a
+        beq.s   go_full                     | reboot
 pk_nk:  dbra    %d3,pk_nx
 pk_done:
         movem.l (%sp)+,%d0-%d3/%a0-%a1
@@ -2179,8 +2229,10 @@ pk_ch:                                      | D1.b = serial character
         beq     do_reboot
         andi.b  #0x5F,%d1                   | 'f' or 'F'
         cmpi.b  #0x46,%d1
+        bne.s   pc_r
+        tst.b   STOPPED
         beq.s   go_full
-        rts
+pc_r:   rts
 
 go_full:                                    | full mode, restart the sequence
         move.b  #1,FULL
@@ -2211,10 +2263,8 @@ pl_ok:  move.b  %d0,%d1
         bra     poll_keys
 
 | ---- after errors: the failed addresses on the LEDs in turn, a phase a second:
-| bits 7-0, 15-8, 23-16, dark (preserves regs; no-op before the first error) ----
+| bits 7-0, 15-8, 23-16, dark (preserves regs; only once FAILN > 0) ----
 led_tick:
-        tst.b   FAILN
-        beq     lt_ret
         movem.l %d0-%d1/%a0,-(%sp)
         move.l  CLOCK,%d0
         sub.l   PH_START,%d0                | time in this phase
@@ -2249,7 +2299,7 @@ lt_dark:
         moveq   #0,%d1
 lt_set: bsr     led_set
         movem.l (%sp)+,%d0-%d1/%a0
-lt_ret: rts
+        rts
 
 | ---- D0 = timer counts since the last call (1 per call without a timer) ----
 tm_delta:
@@ -2312,18 +2362,30 @@ rb_wt:  move.l  #0x40000,%d0
 
 | ================= output helpers =================
 
-| print A0 on the next start-up line (screen + serial), preserves regs
+| print A0 on the next start-up line: serial whole, the screen cut at SCRW,
+| and only while that leaves a status line and an error line above the clock
+| (preserves regs; the string is cut in place) ----
 sayl:
-        move.l  %d0,-(%sp)
+        bsr.s   say_ser
+        movem.l %d0-%d1/%a1-%a2,-(%sp)
         moveq   #0,%d0
         move.b  NEXTL,%d0
-        bsr     say
+        moveq   #0,%d1
+        move.b  CLK_L,%d1
+        subq.w  #2,%d1
+        cmp.w   %d1,%d0
+        bge.s   sl_ret
+        movea.l %a0,%a1
+sl_e:   tst.b   (%a1)+
+        bne.s   sl_e
+        subq.l  #1,%a1
+        bsr     cut
+        bsr     con_print
         addq.b  #1,NEXTL
-        move.l  (%sp)+,%d0
+sl_ret: movem.l (%sp)+,%d0-%d1/%a1-%a2
         rts
 
-| print to screen line D0 and to serial
-say:    bsr     con_print
+| print A0 to serial (with the time, if known) ----
 say_ser:
         movem.l %d0-%d2/%a0-%a1,-(%sp)
         tst.l   SER_BASE
@@ -2467,15 +2529,15 @@ exc_nmi:
         moveq   #BB_SHIFT,%d1
         lsr.l   %d1,%d0
         cmpi.l  #BB_N,%d0
-        bcc.s   nm_ret
+        bcc.s   nm_kbd
         lea     PBTAB,%a0                   | the board's first: its line
         adda.w  %d0,%a0                     | goes to serial again
         tst.b   (%a0)
-        bne.s   nm_ret
+        bne.s   nm_kbd
         st      (%a0)
-        move.b  #1,BB_DIRTY
-        bra.s   nm_ret
-nm_kbd: btst    #3,SYSFLAG                  | no keyboard: not ours
+        addq.b  #1,BB_DIRTY
+nm_kbd:                                     | the keyboard too: the NMI is taken on an
+                                            | edge, so a source left pending blocks it btst    #3,SYSFLAG                  | no keyboard: not ours
         bne.s   nm_ret
         btst    #2,INT_HPIBST               | did the keyboard raise it?
         beq.s   nm_ret
@@ -2526,6 +2588,27 @@ si_nx:  btst    #0,0x1B(%a0)
 si_ret: movem.l (%sp)+,%d0-%d1/%a0-%a1
         rte
 
+| any other card interrupting (levels 1-6): mask its level from now on, in
+| the SR it returns to and in SR_RUN, rather than stop (serial input then
+| comes by polling if the serial card's level is masked too)
+irq_oth:
+        movem.l %d0-%d1,-(%sp)
+        move.w  14(%sp),%d0                 | format/offset word: vector * 4
+        andi.w  #0x0FFF,%d0
+        lsr.w   #2,%d0
+        subi.w  #24,%d0                     | the level
+        lsl.w   #8,%d0
+        andi.w  #0xF8FF,8(%sp)
+        or.w    %d0,8(%sp)
+        move.w  SR_RUN,%d1
+        andi.w  #0x0700,%d1
+        cmp.w   %d1,%d0
+        bls.s   io_ret
+        andi.w  #0xF8FF,SR_RUN
+        or.w    %d0,SR_RUN
+io_ret: movem.l (%sp)+,%d0-%d1
+        rte
+
 exc_bus:
         move.l  PROBE_SP,%d0
         beq.s   eb_real
@@ -2554,6 +2637,7 @@ exc_common:
         moveq   #0,%d7                      | D7: 1 = fault address, -1 = no PC either
 exc_pc: move.l  2(%sp),%d5
 exc_msg:                                    | A0 = name, D5 = PC, D6 = address, D7 as above
+        st      STOPPED                     | from here F does nothing
         movea.l %a0,%a3
         tst.b   PRINT_FLAG                  | fault inside the print routine: don't recurse
         bne.s   ex_blink
@@ -2576,9 +2660,9 @@ exc_msg:                                    | A0 = name, D5 = PC, D6 = address, 
         bsr     hex32
 ex_end: clr.b   (%a1)
         lea     BUF,%a0
-        bsr     msg_line                    | exception line: above the clock
-        bsr     stat_print
         bsr     say_ser
+        bsr     msg_line                    | exception line: above the clock
+        bsr     stat_pad
 ex_blink:
         moveq   #-1,%d1
         bsr     led_set
@@ -2592,7 +2676,7 @@ ex_blink:
         bra.s   ex_blink
 
 | ================= strings =================
-        .balign 2                           | s_bkey must be even: patched by a long write
+        .balign 2
 s_estk:   .asciz "stack overflow"
 s_clknc:  .asciz "No clock"
 s_clknr:  .asciz "Clock not responding"
@@ -2610,6 +2694,8 @@ s_bb:     .asciz "Board "
 s_more:   .asciz " ..."
 s_all:    .asciz "all"
 s_err1:   .asciz "Error "
+s_err1s:  .asciz "Err "
+s_exps:   .asciz " exp "
 s_crcc:   .asciz "Program CRC BAD in cycle "
 s_crcr:   .asciz ": read "
 s_exp:    .asciz " expected "
