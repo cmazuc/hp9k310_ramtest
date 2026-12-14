@@ -1296,15 +1296,19 @@ bm_err: move.l  %a1,-(%sp)
         bcc.s   be_tw
         adda.l  BM_LEN,%a1
         adda.l  BM_LEN,%a1
-be_tw:  cmp.l   (%a1),%d1
+be_tw:  exg     %a0,%a1                     | A0 on the twin while it is read: a
+        cmp.l   (%a0),%d1                   | parity NMI goes by A0's board (exg
+        exg     %a0,%a1                     | leaves the flags alone)
         beq.s   be_bad
         move.l  %d1,(%a0)
         cmp.l   (%a0),%d1
         beq.s   be_cp
         move.l  (%a0),%d2
         bra.s   be_bad
-be_cp:  move.l  %d1,(%a1)
-        cmp.l   (%a1),%d1
+be_cp:  exg     %a0,%a1
+        move.l  %d1,(%a0)
+        cmp.l   (%a0),%d1
+        exg     %a0,%a1
         bne.s   be_ret
 be_bad: bsr     note_err
 be_ret: movea.l (%sp)+,%a1
