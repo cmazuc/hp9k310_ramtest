@@ -32,7 +32,7 @@ Boot the 310 from the network and pick `SYS_RTEST` from the boot ROM's menu.
 ### Modes
 
 - **Quick** (the default) runs tests 1 and 2 only.
-- **Full** runs all 8 tests. To switch, press **F** on the keyboard or type `f` on the serial line. This restarts from test 1 and keeps the errors found so far.
+- **Full** runs all 8 tests. To switch, press **F** on the keyboard or type `f` on the serial line. The test running carries on, and the cycle then goes on to the other 6 tests.
 
 Each pass through the tests is one cycle. Cycles repeat until you reboot.
 

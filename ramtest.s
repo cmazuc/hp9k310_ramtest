@@ -14,7 +14,8 @@
 |   8  Hammer test                     pairs of addresses 32 KB apart read repeatedly
 |
 | Quick mode (the default) runs tests 1 and 2 only.  F on the keyboard or the
-| serial line switches to full mode and restarts from test 1 (errors are kept).
+| serial line switches to full mode: the test running carries on, and the
+| cycle then goes on to the other tests.
 |
 | RAM tested: from the lowest free RAM up to the program.  The program (code, then
 | variables and stack right after it) and the system area from 0xFFFFF000 are
@@ -929,7 +930,7 @@ vectors:
         .long   exc_other
         .endr
 
-| ---- (re)start the test sequence; F jumps here from anywhere ----
+| ---- start the test sequence (from the end of start-up) ----
 restart:
         move.w  #0x2700,%sr
         lea     STACK_TOP,%sp
@@ -2221,7 +2222,8 @@ pk_nx:  move.b  (%a0),%d2                   | status
         cmpi.b  #KEY_F,%d1
         bne.s   pk_nk
         tst.b   STOPPED                     | stopped by an exception: only a
-        beq.s   go_full                     | reboot
+        bne.s   pk_nk                       | reboot
+        bsr.s   go_full
 pk_nk:  dbra    %d3,pk_nx
 pk_done:
         movem.l (%sp)+,%d0-%d3/%a0-%a1
@@ -2238,9 +2240,13 @@ pk_ch:                                      | D1.b = serial character
         beq.s   go_full
 pc_r:   rts
 
-go_full:                                    | full mode, restart the sequence
+go_full:                                    | full mode: the test running carries on,
+        tst.b   FULL                        | and the cycle goes on past the quick
+        bne.s   gf_r                        | tests; the status line shows /8
         move.b  #1,FULL
-        bra     restart
+        move.l  #-1,SER_LAST
+        bsr     show_status
+gf_r:   rts
 
 | ---- show the address in A0 on the LEDs, then poll input (preserves regs) ----
 poll_led:
