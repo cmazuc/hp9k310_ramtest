@@ -43,6 +43,7 @@ $(BIN): $(OBJ) crc_patch.py
 	$(LD) -Ttext=$$base -e _start $< -o $(ELF); \
 	start=$$($(NM) $(ELF) | awk '$$3 == "_start" { print $$1 }'); \
 	end=$$($(NM) $(ELF) | awk '$$3 == "STACK_TOP" { print $$1 }'); \
+	echo "$(BIN): commit $$(sed 's/^\.ascii "\(.*\)"$$/\1/' version.inc)"; \
 	echo "$(BIN): runs at $$start-$$end"; \
 	if [ $$(( 0x$$start != $$base || 0x$$end > $(RAMTOP) )) = 1 ]; then \
 		echo "$(BIN): not placed at $$base below $(RAMTOP)"; exit 1; fi; \
