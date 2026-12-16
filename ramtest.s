@@ -91,7 +91,7 @@
 
 | ---- variables (inside the image, never tested; code must stay below VARS) ----
         .equ    VARS,        code_end       | right after the code
-        .equ    VARS_SIZE,   0x23C+ELOG_N*12
+        .equ    VARS_SIZE,   0x240+ELOG_N*12
         .equ    PROBE_SP,    VARS+0x00      | long: SP to unwind to if a probe faults
         .equ    SEG_S,       VARS+0x04      | long: start of the range being tested
         .equ    SEG_E,       VARS+0x08      | long: its end
@@ -166,7 +166,8 @@
         .equ    STOPPED,     VARS+0x236     | byte: stopped by an exception (F ignored)
         .equ    STK_WARNED,  VARS+0x237     | byte: the stack warning went to serial
         .equ    RUN_CRC,     VARS+0x238     | long: CRC of boot_end..img_crc after start-up
-        .equ    ELOG,        VARS+0x23C     | ELOG_N x (address, expected, read): the latest
+        .equ    TEST_SP,     VARS+0x23C     | long: SP while a test runs (0 = none)
+        .equ    ELOG,        VARS+0x240     | ELOG_N x (address, expected, read): the latest
                                             | errors, error n in entry (n-1) mod ELOG_N
 
         .macro  LEDW reg                    | logical value in \reg (1 = lit), destroys \reg
@@ -950,7 +951,12 @@ rs_cl1: bsr     stat_print
 
 | ================= main loop: run every test in the table, forever =================
 cycle:
-        lea     testtab,%a0
+        move.l  ERRCNT,%d0                  | the boards with errors to serial
+        or.l    PBTAB,%d0                   | again at the start of each cycle
+        or.l    PBTAB+4,%d0
+        beq.s   cy_nb
+        bsr     bb_ser
+cy_nb:  lea     testtab,%a0
         move.l  %a0,TPTR
 t_next: movea.l TPTR,%a0
         move.l  %a0,%d0
@@ -984,8 +990,10 @@ t_rng:  move.l  (%a2)+,SEG_S
         clr.w   STEPS
         movea.l TPTR,%a1
         movea.l -4(%a1),%a1
-        jsr     (%a1)                       | tests may change any register
-t_rnx:  addq.b  #1,RANGE
+        move.l  %sp,TEST_SP                 | a bus error in the range comes back
+        jsr     (%a1)                       | to t_rnx (tests may change any register)
+t_rnx:  clr.l   TEST_SP
+        addq.b  #1,RANGE
         movea.l RPTR,%a2
         cmpa.l  #RANGES+16,%a2
         bcs.s   t_rng
@@ -1465,7 +1473,8 @@ one_step:
 |                      got G, scrolling (err_show); exceptions and Rebooting
 |                      take the last line
 | Serial gets the status line when the test or step changes, the latest
-| error when the count changes, and board lines when they gain bits.
+| error when the count changes, and the board lines when they gain findings
+| and at the start of each cycle.
 show_status:
         movem.l %d0-%d7/%a0-%a6,-(%sp)
         clr.b   ERR_DIRTY                   | both lines are redrawn
@@ -1709,16 +1718,21 @@ ef_l:   bsr     cpystr
         lea     s_at,%a0
         bsr     cpystr
         move.l  (%a2)+,%d0
-        bsr     hex32
+        bclr    #0,%d0                      | bit 0: a bus error there
+        beq.s   ef_a
+        lea     s_bus,%a3
+ef_a:   bsr     hex32
         movea.l %a3,%a0
         bsr     cpystr
+        cmpa.l  #s_bus,%a3
+        beq.s   ef_e
         move.l  (%a2)+,%d0
         bsr     hex32
         lea     s_got,%a0
         bsr     cpystr
         move.l  (%a2),%d0
         bsr     hex32
-        clr.b   (%a1)
+ef_e:   clr.b   (%a1)
         movem.l (%sp)+,%d1-%d2/%a2-%a3
         rts
 
@@ -1729,14 +1743,25 @@ ef_l:   bsr     cpystr
 | w2 the word 2 above (bits 15-0); Dn is the data bit within that word, "all"
 | all 16.  Each board starts a line; a full line continues on the next,
 | indented; only when every line is used is the rest cut off with " ...".
-| Serial gets each line when bits were added (preserves regs). ----
+| Serial gets them all when there are new findings, and from bb_ser at the
+| start of each cycle (preserves regs). ----
 bb_show:
         movem.l %d0-%d6/%a0-%a4,-(%sp)
-        moveq   #0,%d0                      | new bits since last time: A4.  Taken
-        move.b  BB_DIRTY,%d0                | off rather than cleared, so a parity
-        sub.b   %d0,BB_DIRTY                | NMI meanwhile still counts next time
-        movea.l %d0,%a4
-        lea     BUF2,%a1
+        moveq   #0,%d0                      | redrawn: BB_DIRTY taken off rather
+        move.b  BB_DIRTY,%d0                | than cleared, so a parity NMI
+        sub.b   %d0,BB_DIRTY                | meanwhile still counts next time
+        tst.b   %d0
+        sne     %d0                         | A4 bit 1: screen; bit 0: serial too,
+        andi.w  #1,%d0                      | if there were new findings
+        addq.w  #2,%d0
+        movea.w %d0,%a4
+        bra.s   bf_st
+| ---- the same lines to serial only, with no line limit: at the start of
+| each cycle ----
+bb_ser:
+        movem.l %d0-%d6/%a0-%a4,-(%sp)
+        movea.w #1,%a4
+bf_st:  lea     BUF2,%a1
         movea.l %a1,%a2                     | line start, for the length limit
         lea     BBTAB,%a3
         moveq   #0,%d5                      | board
@@ -1822,11 +1847,13 @@ bf_room:
         sub.l   %a2,%d0
         cmp.w   SCRW,%d0
         bls.s   br_ok
-bf_nl:  bsr     msg_line                    | leave at least 2 lines for the
+bf_nl:  cmpa.w  #1,%a4                      | (serial only: no limit)
+        beq.s   bn_go
+        bsr     msg_line                    | leave at least 2 lines for the
         subq.w  #2,%d0                      | errors
         cmp.w   %d7,%d0
         bls.s   br_full
-        bsr.s   bf_out
+bn_go:  bsr.s   bf_out
         moveq   #1,%d0                      | indent 2
 br_sp:  move.b  #0x20,(%a1)+
         dbra    %d0,br_sp
@@ -1838,17 +1865,20 @@ br_full:
         ori.b   #1,%ccr
         rts
 
-| print the line in BUF2 (ending at A1) on line D7, and to serial if bits
-| were added; then A1 = A2 = BUF2 and D7 = the next line
+| print the line in BUF2 (ending at A1) to serial (A4 bit 0) and on line D7
+| (A4 bit 1); then A1 = A2 = BUF2 and D7 = the next line
 bf_out: clr.b   (%a1)
         movem.l %d0/%a0,-(%sp)
         lea     BUF2,%a0
-        cmpa.w  #0,%a4
+        move.w  %a4,%d0
+        btst    #0,%d0
         beq.s   bo_scr
         bsr     say_ser
-bo_scr: move.w  %d7,%d0
+bo_scr: btst    #1,%d0
+        beq.s   bo_nx
+        move.w  %d7,%d0
         bsr     stat_pad
-        movem.l (%sp)+,%d0/%a0
+bo_nx:  movem.l (%sp)+,%d0/%a0
         lea     BUF2,%a1
         movea.l %a1,%a2
         addq.w  #1,%d7
@@ -2535,20 +2565,10 @@ exc_nmi:
         move.b  #1,(%a0)
         move.b  #1,ERR_DIRTY                | redraw (the map may change)
         move.l  8(%sp),%d0                  | the A0 it interrupted: about where
-        sub.l   BB_BASE,%d0                 | the test was reading
-        moveq   #BB_SHIFT,%d1
-        lsr.l   %d1,%d0
-        cmpi.l  #BB_N,%d0
-        bcc.s   nm_kbd
-        lea     PBTAB,%a0                   | the board's first: its line
-        adda.w  %d0,%a0                     | goes to serial again
-        tst.b   (%a0)
-        bne.s   nm_kbd
-        st      (%a0)
-        addq.b  #1,BB_DIRTY
-nm_kbd:                                     | the keyboard too: the NMI is taken on an
-                                            | edge, so a source left pending blocks it btst    #3,SYSFLAG                  | no keyboard: not ours
-        bne.s   nm_ret
+        bsr     pb_mark                     | the test was reading
+nm_kbd: btst    #3,SYSFLAG                  | the keyboard too (the NMI is taken on
+        bne.s   nm_ret                      | an edge, so a source left pending
+                                            | blocks it); no keyboard: not ours
         btst    #2,INT_HPIBST               | did the keyboard raise it?
         beq.s   nm_ret
         movea.l KBD_ST,%a0
@@ -2619,6 +2639,23 @@ irq_oth:
 io_ret: movem.l (%sp)+,%d0-%d1
         rte
 
+| ---- a board's first error with no bits to show (a parity error or a bus
+| error): flag it, so it gets a board line, and its lines go to serial.
+| D0 = address (uses D0-D1/A0) ----
+pb_mark:
+        sub.l   BB_BASE,%d0
+        moveq   #BB_SHIFT,%d1
+        lsr.l   %d1,%d0
+        cmpi.l  #BB_N,%d0
+        bcc.s   pm_ret
+        lea     PBTAB,%a0
+        adda.w  %d0,%a0
+        tst.b   (%a0)
+        bne.s   pm_ret
+        st      (%a0)
+        addq.b  #1,BB_DIRTY
+pm_ret: rts
+
 exc_bus:
         move.l  PROBE_SP,%d0
         beq.s   eb_real
@@ -2626,7 +2663,24 @@ exc_bus:
         clr.l   PROBE_SP
         moveq   #1,%d0
         rts
-eb_real:
+eb_real:                                    | in the range a test is on: the RAM
+        tst.l   TEST_SP                     | didn't answer.  A memory error: count
+        beq.s   eb_stop                     | it, and go on with the next range
+        move.l  10(%sp),%d0                 | (the rest of this pass is skipped)
+        andi.w  #0xFFFC,%d0                 | the long (the second word may fail)
+        cmp.l   SEG_S,%d0
+        bcs.s   eb_stop
+        cmp.l   SEG_E,%d0
+        bcc.s   eb_stop
+        movea.l %d0,%a0
+        addq.l  #1,%a0                      | logged with bit 0 of the address
+        moveq   #0,%d1                      | set: "bus error", no bits
+        moveq   #0,%d2
+        bsr     note_err
+        bsr     pb_mark
+        movea.l TEST_SP,%sp
+        bra     t_rnx
+eb_stop:
         lea     s_ebus,%a0
         bra.s   exc_fa
 exc_addr:
@@ -2712,6 +2766,7 @@ s_exp:    .asciz " expected "
 s_got:    .asciz " got "
 s_rebt:   .asciz "Rebooting"
 s_exc:    .asciz "Exc: "
+s_bus:    .ascii " "
 s_ebus:   .asciz "bus error"
 s_eaddr:  .asciz "address error"
 s_eill:   .asciz "illegal instr"
