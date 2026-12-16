@@ -8,6 +8,7 @@ OBJCOPY = m68k-linux-gnu-objcopy
 
 LOAD    = 0xFFF80000
 RAMTOP  = 0xFFFFF000
+SHORTMIN = 0xFFFF8000 # lowest address a sign-extended 16-bit absolute reaches
 SRC     = ramtest.s
 SIZEELF = ramtest.size.elf
 ELF     = ramtest.elf
@@ -47,6 +48,9 @@ $(BIN): $(OBJ) crc_patch.py
 	echo "$(BIN): runs at $$start-$$end"; \
 	if [ $$(( 0x$$start != $$base || 0x$$end > $(RAMTOP) )) = 1 ]; then \
 		echo "$(BIN): not placed at $$base below $(RAMTOP)"; exit 1; fi; \
+	if [ $$(( 0x$$start < $(SHORTMIN) )) = 1 ]; then \
+		echo "$(BIN): starts below $(SHORTMIN), out of reach of the code's"; \
+		echo "$(BIN): 16-bit absolute addresses"; exit 1; fi; \
 	$(OBJCOPY) -O binary $(ELF) $@; \
 	crc=$$($(NM) $(ELF) | awk '$$3 == "img_crc" { print $$1 }'); \
 	$(PYTHON) crc_patch.py $@ $$(( 0x$$crc - 0x$$start ))

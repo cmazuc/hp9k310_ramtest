@@ -231,13 +231,13 @@ init:
         | addresses may be used (the assembler makes most references to our
         | own labels PC-relative).
         lea     _start(%pc),%a0             | where we are
-        move.l  #_start,%a1                 | where we belong
+        movea.w #_start,%a1                 | where we belong
         cmpa.l  %a0,%a1
         beq.s   i_home
         move.w  #(code_end-_start)/4-1,%d0
 i_cp:   move.l  (%a0)+,(%a1)+
         dbra    %d0,i_cp
-        move.l  #i_home,%a0
+        movea.w #i_home,%a0
         jmp     (%a0)
 i_home: lea     STACK_TOP,%sp
         lea     VARS,%a0                    | clear variables and buffers
@@ -248,21 +248,21 @@ i_clr:  clr.l   (%a0)+
 i_stk:  move.l  #STK_MAGIC,(%a0)+           | the floor shows an overflow and the
                                             | rest how deep it has been
         dbra    %d0,i_stk
-        lea     _start,%a0                  | read back our own copy: its CRC
+        lea     (_start).w,%a0              | read back our own copy: its CRC
         move.l  #img_crc-_start,%d1         | against the one the Makefile put
         bsr     crc32                       | at img_crc (before anything here
-        move.l  %d0,crc_got                 | is patched)
-        move.b  #L0+12,STAT_L               | until the real layout is known
-        move.b  #L0+1,NEXTL
-        move.l  #0x2545F491,RSTATE
-        move.w  #0x2700,SR_RUN              | polled serial until an interrupt is set up
+        move.l  %d0,(crc_got).w             | is patched)
+        move.b  #L0+12,(STAT_L).w           | until the real layout is known
+        move.b  #L0+1,(NEXTL).w
+        move.l  #0x2545F491,(RSTATE).w
+        move.w  #0x2700,(SR_RUN).w          | polled serial until an interrupt is set up
         move.l  SYS_VARS,%d0                | system variable block, if the pointer is sane
         cmp.l   #0xFF800000,%d0
         bcs.s   sv_bad
         cmp.l   #IMG_BASE,%d0
         bcs.s   sv_ok
 sv_bad: moveq   #0,%d0
-sv_ok:  move.l  %d0,SVB
+sv_ok:  move.l  %d0,(SVB).w
         moveq   #24,%d1                     | clock on the last line: the ROM's
         tst.l   %d0                         | display height, if it looks sane
         beq.s   cl_set
@@ -274,17 +274,17 @@ sv_ok:  move.l  %d0,SVB
         bhi.s   cl_set
         move.w  %d0,%d1
 cl_set: subq.b  #1,%d1
-        move.b  %d1,CLK_L
-        move.w  #49,SCRW                    | screen width - 1 (a spare last column)
+        move.b  %d1,(CLK_L).w
+        move.w  #49,(SCRW).w                | screen width - 1 (a spare last column)
         btst    #0,SYSFLAG
         beq.s   sw_ok
-        move.w  #79,SCRW
+        move.w  #79,(SCRW).w
 sw_ok:  moveq   #-1,%d0
-        move.l  %d0,SER_LAST
+        move.l  %d0,(SER_LAST).w
         lea     BUF,%a1                     | banner, and the commit flush right
         lea     s_banner,%a0                | if a space between them fits
         bsr     cpystr
-        lea     BUF+1-(s_vend-s_ver),%a2
+        lea     (BUF+1-(s_vend-s_ver)).w,%a2
         adda.w  SCRW,%a2
         cmpa.l  %a2,%a1
         bcc.s   bn_pr
@@ -305,11 +305,11 @@ bn_pr:
         bsr     tm_init
         bsr     find_serial                 | sets SER_BASE, inits UART
         bsr     find_kbd                    | sets KBD_ST / KBD_DT
-        st      CLK_ST
+        st      (CLK_ST).w
         bsr     clk_show                    | clock line, and the time for serial
-        tst.b   CLK_ST                      | answers but isn't set: start it
+        tst.b   (CLK_ST).w                  | answers but isn't set: start it
         beq.s   i_clk                       | at 1970-01-01 00:00:00
-        tst.b   CLK_OK
+        tst.b   (CLK_OK).w
         bne.s   i_clk
         lea     ck_epoch,%a0
         bsr     rtc_write
@@ -335,20 +335,20 @@ i_clk:
         cmp.l   #IMG_BASE,%d0
         bcs.s   lr_ok
 lr_bad: move.l  #FALLBACK_LOW,%d0
-lr_ok:  move.l  %d0,HI_S
-        move.l  #boot_end,HI_E              | start-up code is tested too
+lr_ok:  move.l  %d0,(HI_S).w
+        move.l  #boot_end,(HI_E).w          | start-up code is tested too
 
         | ---- the ROM's variables sit at the bottom of the RAM it accepted; if its
         | RAM test failed, it moved them above the failure, leaving the RAM below
         | out.  Find the real bottom: probe down in RAM_STEP blocks ----
         move.l  SVB,%d2
         bne.s   lo_sv
-        move.l  %d0,LO_S                    | pointer not valid: no lower range
-        move.l  %d0,LO_E                    | (where the ROM's variables are is
+        move.l  %d0,(LO_S).w                | pointer not valid: no lower range
+        move.l  %d0,(LO_E).w                | (where the ROM's variables are is
         bra.s   lo_end                      | unknown)
 lo_sv:  andi.w  #0xFFFC,%d2                 | a whole number of longs below them
-        move.l  %d2,LO_S
-        move.l  %d2,LO_E
+        move.l  %d2,(LO_S).w
+        move.l  %d2,(LO_E).w
         andi.l  #-RAM_STEP,%d2
 lo_dn:  cmp.l   #RAM_MIN,%d2
         bcs.s   lo_end
@@ -356,12 +356,12 @@ lo_dn:  cmp.l   #RAM_MIN,%d2
         bsr     badaddr                     | (reads into D1)
         tst.l   %d0
         bne.s   lo_end                      | bus error: no RAM here
-        move.l  %d2,LO_S
+        move.l  %d2,(LO_S).w
         sub.l   #RAM_STEP,%d2
         bra.s   lo_dn
 lo_end: move.l  LO_S,%d0
         andi.l  #-1<<BB_SHIFT,%d0
-        move.l  %d0,BB_BASE
+        move.l  %d0,(BB_BASE).w
 
         | ---- parity: clear what the ROM left pending, then check.  After the
         | probes: RAM nothing has written since power-on may have bad parity ----
@@ -372,7 +372,7 @@ lo_end: move.l  LO_S,%d0
         bne.s   pa_no                       | no parity control
         moveq   #1,%d1
         bsr     badwrite
-        st      PAR_OK
+        st      (PAR_OK).w
 pa_no:
 
         | ---- total memory: from the real bottom ----
@@ -425,7 +425,87 @@ mm_hi:  move.l  HI_S,%d0
         lea     BUF,%a0
         bsr     sayl
 mm_end:
-        move.b  NEXTL,PROG_L                | (crc_chk may rewrite it)
+        | ---- parity: in each megabyte tested, one word written with bad parity
+        | forced (PAR_REG = 2) must raise the NMI when read back with checking on
+        | again; the handler then marks A0's board in PBTAB.  No NMI: that
+        | megabyte has no parity, or its checking doesn't work ----
+        tst.b   (PAR_OK).w
+        beq.w   pt_end
+        moveq   #0,%d5                      | megabytes with no NMI, a bit each
+        moveq   #0,%d6                      | megabytes tried
+        moveq   #0,%d7                      | block
+pt_blk: move.l  %d7,%d3
+        moveq   #BB_SHIFT,%d0
+        lsl.l   %d0,%d3
+        add.l   BB_BASE,%d3                 | its start
+        lea     RANGES,%a3
+pt_rng: move.l  (%a3)+,%d0
+        move.l  (%a3)+,%d1
+        cmp.l   %d3,%d0
+        bcc.s   pt_in
+        move.l  %d3,%d0                     | the lowest tested address in it
+pt_in:  cmp.l   %d1,%d0
+        bcc.s   pt_rn                       | none in this range
+        move.l  %d0,%d2
+        sub.l   %d3,%d2
+        cmpi.l  #1<<BB_SHIFT,%d2
+        bcs.s   pt_try
+pt_rn:  cmpa.w  #RANGES+16,%a3
+        bcs.s   pt_rng
+        bra.s   pt_nx                       | not tested: skip it
+pt_try: movea.l %d0,%a0
+        lea     PAR_REG,%a2
+        move.w  (%a0),%d4                   | (put back afterwards)
+        move.b  #2,(%a2)                    | writes get bad parity
+        move.w  %d4,(%a0)
+        move.b  #1,(%a2)                    | checking again
+        tst.w   (%a0)                       | the NMI comes here
+        nop
+        move.w  %d4,(%a0)                   | good parity back
+        addq.w  #1,%d6
+        lea     PBTAB,%a2
+        tst.b   0(%a2,%d7.w)
+        bne.s   pt_nx
+        bset    %d7,%d5
+pt_nx:  addq.w  #1,%d7
+        cmpi.w  #BB_N,%d7
+        bcs.s   pt_blk
+        clr.l   (PBTAB).w                   | not errors: forget them
+        clr.l   (PBTAB+4).w
+        clr.b   (BB_DIRTY).w
+        clr.b   (ERR_DIRTY).w
+        lea     BUF,%a1
+        lea     s_par,%a0
+        bsr     cpystr
+        tst.l   %d5
+        bne.s   pt_bad
+        lea     s_parok,%a0                 | "checked on all N MB"
+        bsr     cpystr
+        move.l  %d6,%d0
+        bsr     dec32
+        lea     s_parmb,%a0
+        bsr     cpystr
+        bra.s   pt_say
+pt_bad: lea     s_parno,%a0                 | "not checked on" and the megabytes,
+        bsr     cpystr                      | by top address
+        moveq   #0,%d7
+pt_l:   btst    %d7,%d5
+        beq.s   pt_ln
+        move.b  #0x20,(%a1)+
+        move.l  %d7,%d0
+        moveq   #BB_SHIFT,%d1
+        lsl.l   %d1,%d0
+        add.l   BB_BASE,%d0
+        ori.l   #(1<<BB_SHIFT)-1,%d0
+        bsr     hex32
+pt_ln:  addq.w  #1,%d7
+        cmpi.w  #BB_N,%d7
+        bcs.s   pt_l
+pt_say: clr.b   (%a1)
+        lea     BUF,%a0
+        bsr     sayl
+pt_end:
+        move.b  (NEXTL).w,(PROG_L).w        | (crc_chk may rewrite it)
         lea     BUF,%a1                     | the hole for the program itself,
         lea     s_prog,%a0                  | without the start-up code
         bsr     cpystr
@@ -459,7 +539,7 @@ pc_end: clr.b   (%a1)
 
         | ---- LED scale: smallest power-of-two step that fits the range in 8 bits ----
         move.l  LO_S,%d1
-        move.l  %d1,LED_BASE
+        move.l  %d1,(LED_BASE).w
         move.l  #boot_end-1,%d0
         sub.l   %d1,%d0                     | highest offset
         moveq   #0,%d2
@@ -469,12 +549,12 @@ ls_lp:  move.l  %d0,%d3
         bls.s   ls_ok
         addq.w  #1,%d2
         bra.s   ls_lp
-ls_ok:  move.b  %d2,LED_SHIFT
-        move.b  NEXTL,STAT_L                | status lines follow the start-up report
+ls_ok:  move.b  %d2,(LED_SHIFT).w
+        move.b  (NEXTL).w,(STAT_L).w        | status lines follow the start-up report
         lea     boot_end,%a0                | what stays of the program, as it is
         move.l  #img_crc-boot_end,%d1       | now (the serial vector is patched):
         bsr     crc32                       | crc_chk compares with it each cycle
-        move.l  %d0,RUN_CRC
+        move.l  %d0,(RUN_CRC).w
         bra     restart
 
 | ================= start-up hardware report =================
@@ -578,7 +658,7 @@ hw_io:  clr.b   (%a1)
         lea     s_ser,%a0
         bsr     cpystr
         lea     s_serfmt,%a0
-        tst.l   SER_BASE
+        tst.l   (SER_BASE).w
         bne.s   hw_s1
         lea     s_none,%a0
 hw_s1:  bsr     cpystr
@@ -658,8 +738,8 @@ cf_no:  suba.l  %a0,%a0
 | ---- keyboard: register addresses from the system variable block if valid ----
 find_kbd:
         movem.l %d0-%d3/%a0-%a1,-(%sp)
-        move.l  #HIL_BASE+3,KBD_ST          | default: internal keyboard
-        move.l  #HIL_BASE+1,KBD_DT
+        move.l  #HIL_BASE+3,(KBD_ST).w      | default: internal keyboard
+        move.l  #HIL_BASE+1,(KBD_DT).w
         move.l  SVB,%d0
         beq.s   fk_done
         movea.l %d0,%a1
@@ -681,8 +761,8 @@ find_kbd:
         bsr     badaddr
         tst.l   %d0
         bne.s   fk_done
-        move.l  %d2,KBD_ST
-        move.l  %d3,KBD_DT
+        move.l  %d2,(KBD_ST).w
+        move.l  %d3,(KBD_DT).w
 fk_done:
         | The keyboard controller arrives masked, and then reports nothing,
         | not even the Reset key.  Unmask it.
@@ -736,7 +816,7 @@ try_sc:                                     | D2 = select code; Z set on success
         cmpi.b  #0x02,%d1
         bne     ts_no
         movea.l %d3,%a0
-        move.l  %d3,SER_BASE
+        move.l  %d3,(SER_BASE).w
         move.b  #0xFF,1(%a0)                | reset
         move.l  #2000,%d0
         bsr     delay
@@ -765,7 +845,7 @@ try_sc:                                     | D2 = select code; Z set on success
         subq.w  #1,%d0                      | run with mask = level - 1
         lsl.w   #8,%d0
         ori.w   #0x2000,%d0
-        move.w  %d0,SR_RUN
+        move.w  %d0,(SR_RUN).w
         move.b  #0x80,3(%a0)                | card interrupt enable
         movem.l (%sp)+,%d1/%d3/%a1
         moveq   #0,%d0                      | Z set
@@ -779,7 +859,7 @@ ts_no:  movem.l (%sp)+,%d1/%d3/%a1
 | or doesn't count, when CLOCK counts polls instead ----
 tm_init:
         movem.l %d0-%d2/%a0,-(%sp)
-        move.l  #NOTM_CALLS,TM_PS
+        move.l  #NOTM_CALLS,(TM_PS).w
         lea     PTM_CR2,%a0
         bsr     badaddr
         tst.l   %d0
@@ -801,9 +881,9 @@ tm_init:
         moveq   #0,%d0
         move.w  %d2,%d0
         lsl.l   #5,%d0
-        move.l  %d0,TM_PS
+        move.l  %d0,(TM_PS).w
         bsr     tm_read
-        move.w  %d0,TM_LAST                 | CLOCK counts from here
+        move.w  %d0,(TM_LAST).w             | CLOCK counts from here
 ti_ret: movem.l (%sp)+,%d0-%d2/%a0
         rts
 
@@ -813,11 +893,11 @@ hex8:                                       | D0.b -> 2 hex chars at (A1)+ (uses
         bra     hx_lp
 
 probe_led:                                  | fault-safe first LED write (all lit)
-        move.l  %sp,PROBE_SP
+        move.l  %sp,(PROBE_SP).w
         moveq   #-1,%d1
         LEDW    %d1
-        clr.l   PROBE_SP
-        move.b  #1,LED_OK
+        clr.l   (PROBE_SP).w
+        move.b  #1,(LED_OK).w
         rts
 
 s_banner: .ascii "HP 9000/310 Memory Test - F: full test, "
@@ -872,6 +952,10 @@ s_prog2:  .asciz " ("
 s_prog3:  .asciz " bytes)"
 s_crcok:  .asciz ", CRC OK"
 s_crcbad: .asciz ", CRC BAD: read "
+s_par:    .asciz "Parity: "
+s_parok:  .asciz "checked on all "
+s_parmb:  .asciz " MB"
+s_parno:  .asciz "not checked on"
 
 | DIO card IDs and names after "HP98" (ID byte, name; 0 ends the table)
 cardtab:
@@ -938,10 +1022,10 @@ vectors:
 restart:
         move.w  #0x2700,%sr
         lea     STACK_TOP,%sp
-        clr.b   PRINT_FLAG
-        clr.l   CYCLE
+        clr.b   (PRINT_FLAG).w
+        clr.l   (CYCLE).w
         moveq   #-1,%d0
-        move.l  %d0,SER_LAST
+        move.l  %d0,(SER_LAST).w
         lea     BUF,%a0                     | clear the lines under the status line
         movea.l %a0,%a1
         bsr     pad
@@ -949,7 +1033,7 @@ restart:
 rs_cl1: bsr     stat_print
         subq.w  #1,%d0
         bne.s   rs_cl1
-        st      EL_LINE                     | the error lines again
+        st      (EL_LINE).w                 | the error lines again
         move.w  SR_RUN,%sr                  | from here serial input arrives by interrupt
 
 | ================= main loop: run every test in the table, forever =================
@@ -960,14 +1044,14 @@ cycle:
         beq.s   cy_nb
         bsr     bb_ser
 cy_nb:  lea     testtab,%a0
-        move.l  %a0,TPTR
+        move.l  %a0,(TPTR).w
 t_next: movea.l TPTR,%a0
         move.l  %a0,%d0
         sub.l   #testtab,%d0
         lsr.w   #3,%d0                      | test number = entry number
         tst.l   (%a0)
         beq     t_done
-        tst.b   FULL
+        tst.b   (FULL).w
         bne.s   t_run
         cmpi.w  #QUICK_N,%d0                | quick mode: first tests only
         bcc     t_done
@@ -977,32 +1061,32 @@ t_run:
 t_stk:  cmpi.l  #STK_MAGIC,(%a2)+
         bne     stk_bad
         dbra    %d1,t_stk
-        move.b  %d0,TESTNO
-        move.l  (%a0)+,TNAME
+        move.b  %d0,(TESTNO).w
+        move.l  (%a0)+,(TNAME).w
         addq.l  #4,%a0                      | (the routine: -4(TPTR))
-        move.l  %a0,TPTR
-        clr.b   RANGE
+        move.l  %a0,(TPTR).w
+        clr.b   (RANGE).w
         lea     RANGES,%a2                  | run it over each range
-t_rng:  move.l  (%a2)+,SEG_S
-        move.l  (%a2)+,SEG_E
-        move.l  %a2,RPTR
+t_rng:  move.l  (%a2)+,(SEG_S).w
+        move.l  (%a2)+,(SEG_E).w
+        move.l  %a2,(RPTR).w
         move.l  SEG_S,%d0
         cmp.l   SEG_E,%d0
         beq.s   t_rnx                       | empty
-        clr.w   STEP
-        clr.w   STEPS
+        clr.w   (STEP).w
+        clr.w   (STEPS).w
         movea.l TPTR,%a1
         movea.l -4(%a1),%a1
-        move.l  %sp,TEST_SP                 | a bus error in the range comes back
+        move.l  %sp,(TEST_SP).w             | a bus error in the range comes back
         jsr     (%a1)                       | to t_rnx (tests may change any register)
-t_rnx:  clr.l   TEST_SP
-        addq.b  #1,RANGE
+t_rnx:  clr.l   (TEST_SP).w
+        addq.b  #1,(RANGE).w
         movea.l RPTR,%a2
-        cmpa.l  #RANGES+16,%a2
+        cmpa.w  #RANGES+16,%a2
         bcs.s   t_rng
         bra     t_next
 t_done: bsr     crc_chk
-        addq.l  #1,CYCLE
+        addq.l  #1,(CYCLE).w
         bra     cycle
 
 testtab:
@@ -1019,12 +1103,12 @@ testtab:
 
 | ---- start step D0.w of the current test and show it ----
 set_step:
-        move.w  %d0,STEP
+        move.w  %d0,(STEP).w
         bra     show_status
 
 | ---- record a miscompare: A0 = address, D1 = expected, D2 = read (preserves regs) ----
 note_err:
-        addq.l  #1,ERRCNT
+        addq.l  #1,(ERRCNT).w
         movem.l %d0/%a1,-(%sp)              | into the log for the screen
         move.l  ERRCNT,%d0
         subq.l  #1,%d0
@@ -1053,9 +1137,9 @@ note_err:
         cmp.l   %d0,%d3
         beq.s   ne_bb
         move.l  %d3,(%a1)
-        addq.b  #1,BB_DIRTY                 | (counted: see bb_show)
+        addq.b  #1,(BB_DIRTY).w             | (counted: see bb_show)
 ne_bb:  movem.l (%sp)+,%d0/%d3/%a1
-        move.b  #1,ERR_DIRTY
+        move.b  #1,(ERR_DIRTY).w
         bsr     err_due                     | a failing chip mustn't print for every error
         movem.l %d0/%a1,-(%sp)
         moveq   #0,%d0                      | seen this address before?
@@ -1065,17 +1149,17 @@ ne_bb:  movem.l (%sp)+,%d0/%d3/%a1
 ne_lp:  cmpa.l  (%a1)+,%a0
         beq.s   ne_old
 ne_chk: dbra    %d0,ne_lp
-        cmpi.b  #MAXFAIL,FAILN
+        cmpi.b  #MAXFAIL,(FAILN).w
         bcc.s   ne_old                      | table full: status line only
         move.l  %a0,(%a1)                   | A1 is at the first free entry:
-        addq.b  #1,FAILN                    | the LEDs cycle through it too
+        addq.b  #1,(FAILN).w                | the LEDs cycle through it too
 ne_old: movem.l (%sp)+,%d0/%a1
         rts
 
 | ---- show the errors if they changed and the last showing was over a quarter
 | second ago; otherwise a later poll does it (preserves regs) ----
 err_due:
-        tst.b   ERR_DIRTY
+        tst.b   (ERR_DIRTY).w
         beq.s   ed_ret
         movem.l %d0-%d1,-(%sp)
         move.l  CLOCK,%d0
@@ -1085,7 +1169,7 @@ err_due:
         cmp.l   %d1,%d0
         movem.l (%sp)+,%d0-%d1              | (leaves the flags alone)
         bcs.s   ed_ret
-        move.l  CLOCK,ERR_T0
+        move.l  (CLOCK).w,(ERR_T0).w
         bra     show_status
 ed_ret: rts
 
@@ -1094,7 +1178,7 @@ rand_next:
         move.l  %d1,-(%sp)
         move.l  RSTATE,%d0
         RND     %d0,%d1
-        move.l  %d0,RSTATE
+        move.l  %d0,(RSTATE).w
         move.l  (%sp)+,%d1
         rts
 
@@ -1150,14 +1234,33 @@ md_lp:  subq.l  #4,%a0
         bhi.s   md_lp
         rts
 
-| walking-ones address test.  Positions: base and base + 4 << k inside the
-| tested RAM.  All hold P; each in turn is set to ~P and every other position must
-| still read P.  Done for P = 0x55555555 and 0xAAAAAAAA.
+| walking-ones address test.  Positions: a base aligned to 2^K and base + 4 << k
+| up to 2^(K-1), the largest K that fits in the tested RAM, so each position
+| differs from the base in one address line.  All hold P; each in turn is set
+| to ~P and every other position must still read P.  Done for P = 0x5555AAAA
+| and 0xAAAA5555: the two words of a long differ, so A1 counts too.
 aw_seg:
-        movea.l SEG_S,%a3
-        move.l  SEG_E,%d5
-        sub.l   %a3,%d5                     | bytes tested
-        move.l  #0x55555555,%d0
+        move.l  #0x800000,%d5               | 2^K: from the 8 MB RAM window down
+aw_k:   move.l  %d5,%d0
+        subq.l  #1,%d0
+        move.l  SEG_S,%d3
+        add.l   %d0,%d3
+        bcs.s   aw_kn                       | past the top of memory
+        not.l   %d0
+        and.l   %d0,%d3                     | base: SEG_S rounded up to 2^K
+        move.l  %d5,%d0
+        lsr.l   #1,%d0
+        addq.l  #4,%d0
+        add.l   %d3,%d0                     | the last position's end
+        bcs.s   aw_kn
+        cmp.l   SEG_E,%d0
+        bls.s   aw_go
+aw_kn:  lsr.l   #1,%d5
+        cmpi.l  #8,%d5                      | base and base + 4 at least
+        bcc.s   aw_k
+        rts
+aw_go:  movea.l %d3,%a3
+        move.l  #0x5555AAAA,%d0
         moveq   #1,%d4                      | two patterns
 aw_pat: moveq   #0,%d6
 aw_f:   move.l  %d0,0(%a3,%d6.l)            | every position = P
@@ -1189,7 +1292,10 @@ aw_in:  NEXTOFF %d6
         dbra    %d4,aw_pat
         rts
 
-| own address: every long = its address, check and write the complement, check
+| own address: every long = its address, check and write the complement, check.
+| The complement goes in a byte at a time, bytes 0, 1, 3, 2: a byte strobe
+| (UDS, LDS) stuck active spoils the byte written before its twin, unless the
+| two hold the same value
 oa_seg:
         movea.l SEG_S,%a0
         movea.l SEG_E,%a2
@@ -1203,7 +1309,16 @@ oa_f:   move.l  %a0,%d0
 oa_c:   move.l  %a0,%d1
         CHECK
         not.l   %d1
-        move.l  %d1,(%a0)+
+        swap    %d1                         | high word: even byte, then odd
+        rol.w   #8,%d1
+        move.b  %d1,(%a0)
+        rol.w   #8,%d1
+        move.b  %d1,1(%a0)
+        swap    %d1                         | low word: odd byte, then even
+        move.b  %d1,3(%a0)
+        rol.w   #8,%d1
+        move.b  %d1,2(%a0)
+        addq.l  #4,%a0
         POLL
         cmpa.l  %a2,%a0
         bcs.s   oa_c
@@ -1332,7 +1447,7 @@ bm_seg:
         lsr.l   #1,%d0
         andi.l  #0xFFFFFFE0,%d0             | half, whole 32-byte blocks
         beq.s   bm_ret
-        move.l  %d0,BM_LEN
+        move.l  %d0,(BM_LEN).w
         movea.l SEG_S,%a3                   | A
         movea.l %a3,%a6
         adda.l  %d0,%a6                     | B
@@ -1405,33 +1520,35 @@ t_mi_ones:
         lea     mi_seg,%a1
         bra     two_pats
 
-t_mi_8bit:                                  | 0x01010101 << 0..7 (the inversion covers ~)
-        move.w  #8,STEPS
-        clr.l   LOOPI
+t_mi_8bit:                                  | 0x01010101 << 0..7, high byte of each word
+                                            | inverted (the inversion pass covers ~)
+        move.w  #8,(STEPS).w
+        clr.l   (LOOPI).w
 t4_lp:  move.l  LOOPI,%d0
         addq.w  #1,%d0
         bsr     set_step
         move.l  #0x01010101,%d1
         move.l  LOOPI,%d0
         lsl.l   %d0,%d1
-        move.l  %d1,PAT
+        eori.l  #0xFF00FF00,%d1             | D(n) and D(n+8) differ on the 16-bit bus
+        move.l  %d1,(PAT).w
         bsr     mi_seg
-        addq.l  #1,LOOPI
-        cmpi.l  #8,LOOPI
+        addq.l  #1,(LOOPI).w
+        cmpi.l  #8,(LOOPI).w
         bcs.s   t4_lp
         rts
 
 t_mi_rand:
-        move.w  #2,STEPS
-        clr.l   LOOPI
+        move.w  #2,(STEPS).w
+        clr.l   (LOOPI).w
 t5_lp:  move.l  LOOPI,%d0
         addq.w  #1,%d0
         bsr     set_step
         bsr     rand_next
-        move.l  %d0,PAT
+        move.l  %d0,(PAT).w
         bsr     mi_seg
-        addq.l  #1,LOOPI
-        cmpi.l  #2,LOOPI
+        addq.l  #1,(LOOPI).w
+        cmpi.l  #2,(LOOPI).w
         bcs.s   t5_lp
         rts
 
@@ -1442,7 +1559,7 @@ t_block_move:
 t_rand_seq:
         bsr     one_step
         bsr     rand_next                   | never 0, so the sequence never sticks
-        move.l  %d0,SEED
+        move.l  %d0,(SEED).w
         bra     rs_seg
 
 t_hammer:
@@ -1450,22 +1567,22 @@ t_hammer:
 
 | ---- run A1 with PAT = 0 as step 1, then PAT = all ones as step 2 ----
 two_pats:
-        move.w  #2,STEPS
+        move.w  #2,(STEPS).w
         moveq   #1,%d0
         bsr     set_step
-        clr.l   PAT
+        clr.l   (PAT).w
         move.l  %a1,-(%sp)
         jsr     (%a1)
         movea.l (%sp)+,%a1
         moveq   #2,%d0
         bsr     set_step
         moveq   #-1,%d0
-        move.l  %d0,PAT
+        move.l  %d0,(PAT).w
         jmp     (%a1)
 
 | ---- a test of one step: show step 1/1 ----
 one_step:
-        move.w  #1,STEPS
+        move.w  #1,(STEPS).w
         moveq   #1,%d0
         bra     set_step
 
@@ -1480,7 +1597,7 @@ one_step:
 | and at the start of each cycle.
 show_status:
         movem.l %d0-%d7/%a0-%a6,-(%sp)
-        clr.b   ERR_DIRTY                   | both lines are redrawn
+        clr.b   (ERR_DIRTY).w               | both lines are redrawn
         lea     BUF,%a1
         lea     s_cyc,%a0
         bsr     cpystr
@@ -1493,7 +1610,7 @@ show_status:
         bsr     dec32
         move.b  #0x2F,(%a1)+                | /
         moveq   #QUICK_N,%d0
-        tst.b   FULL
+        tst.b   (FULL).w
         beq.s   ss_n
         moveq   #NTESTS,%d0
 ss_n:   bsr     dec32
@@ -1510,7 +1627,7 @@ ss_pf:  bsr     cpystr
 ss_nm:  movea.l %a2,%a0
         bsr     cpystr
         move.b  #0x5D,(%a1)+                | ]
-        tst.w   STEPS
+        tst.w   (STEPS).w
         beq.s   ss_1
         lea     s_step,%a0
         bsr     cpystr
@@ -1539,7 +1656,7 @@ ss_st:  clr.b   (%a1)
         move.w  STEP,%d0
         cmp.l   SER_LAST,%d0                | screen and serial: only when it
         beq.s   ss_2p                       | changes (restart sets SER_LAST -1)
-        move.l  %d0,SER_LAST
+        move.l  %d0,(SER_LAST).w
         lea     BUF,%a0
         bsr     say_ser
         moveq   #0,%d0
@@ -1552,14 +1669,14 @@ ss_2p:  moveq   #1,%d7                      | boards under the status line,
         or.l    PBTAB,%d0                   | when they gain bits, or after
         or.l    PBTAB+4,%d0                 | restart cleared them
         beq.s   ss_el
-        tst.b   BB_DIRTY
+        tst.b   (BB_DIRTY).w
         bne.s   ss_bb
-        cmpi.b  #-1,EL_LINE
+        cmpi.b  #-1,(EL_LINE).w
         beq.s   ss_bb
         move.b  BB_NEXT,%d7
         bra.s   ss_el
 ss_bb:  bsr     bb_show                     | (D7 = the line after them)
-        move.b  %d7,BB_NEXT
+        move.b  %d7,(BB_NEXT).w
 ss_el:  bsr     err_show
         movem.l (%sp)+,%d0-%d7/%a0-%a6
         rts
@@ -1583,16 +1700,16 @@ err_show:
         sub.l   EL_T0,%d0
         cmp.l   TM_PS,%d0
         bcc.s   es_go
-        move.b  #1,ERR_DIRTY                | too soon: a later poll does it
+        move.b  #1,(ERR_DIRTY).w            | too soon: a later poll does it
         bra     es_ret
-es_go:  move.l  CLOCK,EL_T0
-        move.b  %d7,EL_LINE
-        move.l  %d5,EL_DRAWN
+es_go:  move.l  (CLOCK).w,(EL_T0).w
+        move.b  %d7,(EL_LINE).w
+        move.l  %d5,(EL_DRAWN).w
         tst.l   %d5                         | serial: the latest
         beq.s   es_ns
         cmp.l   ERR_SHOWN,%d5
         beq.s   es_ns
-        move.l  %d5,ERR_SHOWN
+        move.l  %d5,(ERR_SHOWN).w
         lea     BUF2,%a1
         move.l  %d5,%d0
         bsr     err_fmt
@@ -1674,7 +1791,7 @@ crc_chk:
         beq.s   cc_ret
         cmp.l   CRC_BAD,%d0
         beq.s   cc_ret
-        move.l  %d0,CRC_BAD
+        move.l  %d0,(CRC_BAD).w
         lea     BUF,%a1                     | "Program CRC BAD in cycle N: read X
         lea     s_crcc,%a0                  | expected Y"
         bsr     cpystr
@@ -1712,7 +1829,7 @@ err_fmt:
         adda.w  %d1,%a2
         lea     s_err1,%a0                  | 50 columns: "Err N at A exp E got G"
         lea     s_exp,%a3
-        cmpi.w  #49,SCRW
+        cmpi.w  #49,(SCRW).w
         bhi.s   ef_l
         lea     s_err1s,%a0
         lea     s_exps,%a3
@@ -1727,7 +1844,7 @@ ef_l:   bsr     cpystr
 ef_a:   bsr     hex32
         movea.l %a3,%a0
         bsr     cpystr
-        cmpa.l  #s_bus,%a3
+        cmpa.w  #s_bus,%a3
         beq.s   ef_e
         move.l  (%a2)+,%d0
         bsr     hex32
@@ -1752,7 +1869,7 @@ bb_show:
         movem.l %d0-%d6/%a0-%a4,-(%sp)
         moveq   #0,%d0                      | redrawn: BB_DIRTY taken off rather
         move.b  BB_DIRTY,%d0                | than cleared, so a parity NMI
-        sub.b   %d0,BB_DIRTY                | meanwhile still counts next time
+        sub.b   %d0,(BB_DIRTY).w            | meanwhile still counts next time
         tst.b   %d0
         sne     %d0                         | A4 bit 1: screen; bit 0: serial too,
         andi.w  #1,%d0                      | if there were new findings
@@ -1942,10 +2059,10 @@ clk_tick:
 | serial once.  Text at BUF2+32: the clock registers are at BUF2 (preserves regs) ----
 clk_show:
         movem.l %d0-%d2/%a0-%a2,-(%sp)
-        move.l  CLOCK,CLK_T0
+        move.l  (CLOCK).w,(CLK_T0).w
         lea     BUF2+32,%a1
         movea.w CLK_MSG,%a0
-        tst.b   CLK_ST
+        tst.b   (CLK_ST).w
         beq.s   cs_msg
         bsr     rtc_read
         lea     s_clknc,%a0
@@ -1956,9 +2073,9 @@ clk_show:
         beq.s   cs_no
         bsr     rtc_fmt
         bra.s   cs_stk
-cs_no:  clr.b   CLK_ST
-        clr.b   CLK_OK
-        move.w  %a0,CLK_MSG                 | (the strings are at FFFFxxxx)
+cs_no:  clr.b   (CLK_ST).w
+        clr.b   (CLK_OK).w
+        move.w  %a0,(CLK_MSG).w             | (the strings are at FFFFxxxx)
 cs_msg: bsr     cpystr
 cs_stk: movea.l %a1,%a2                     | a stack warning, if due, starts here
         bsr     stk_used
@@ -1973,9 +2090,9 @@ cs_stk: movea.l %a1,%a2                     | a stack warning, if due, starts he
         move.l  #STACK_SIZE,%d0
         bsr     dec32
         clr.b   (%a1)
-        tst.b   STK_WARNED                  | the first to serial too
+        tst.b   (STK_WARNED).w              | the first to serial too
         bne.s   cs_r
-        st      STK_WARNED
+        st      (STK_WARNED).w
         lea     2(%a2),%a0
         bsr     say_ser
 cs_r:   lea     BUF2+32+1,%a0               | move it flush right
@@ -2160,9 +2277,9 @@ cf_ns:  cmp.b   (%a3)+,%d0
         moveq   #18,%d4
 cf_tm:  move.b  (%a0)+,(%a3)+
         dbra    %d4,cf_tm
-        st      CLK_OK
+        st      (CLK_OK).w
         bra.s   cf_ret
-cf_bad: clr.b   CLK_OK
+cf_bad: clr.b   (CLK_OK).w
         movea.l %a2,%a1
         lea     s_clkbad,%a0
         bsr     cpystr
@@ -2199,7 +2316,7 @@ kc_go:  move.b  %d1,(%a0)
 
 ser_putc:                                   | D0.b = char (preserves regs); no-op without a card
         movem.l %d1-%d2/%a0,-(%sp)
-        tst.l   SER_BASE
+        tst.l   (SER_BASE).w
         beq.s   sp_ret
         movea.l SER_BASE,%a0
         move.l  #50000,%d2
@@ -2226,7 +2343,7 @@ pk_rx:  moveq   #0,%d0                      | what the interrupt took, first
         move.b  0(%a0,%d0.w),%d1
         addq.b  #1,%d0
         andi.b  #RXMASK,%d0
-        move.b  %d0,RX_TAIL
+        move.b  %d0,(RX_TAIL).w
         bsr.s   pk_ch
         bra.s   pk_rx
 pk_poll:
@@ -2254,7 +2371,7 @@ pk_nx:  move.b  (%a0),%d2                   | status
         bne.s   pk_nk
         cmpi.b  #KEY_F,%d1
         bne.s   pk_nk
-        tst.b   STOPPED                     | stopped by an exception: only a
+        tst.b   (STOPPED).w                 | stopped by an exception: only a
         bne.s   pk_nk                       | reboot
         bsr.w   go_full
 pk_nk:  dbra    %d3,pk_nx
@@ -2275,7 +2392,7 @@ pk_ch:
         bne.s   pc_num                      | 1: after the t, a space
         cmpi.b  #0x20,%d1
         bne.s   pc_key
-        clr.l   TS_VAL
+        clr.l   (TS_VAL).w
         move.b  #2,(%a0)
         rts
 pc_num: cmpi.b  #0x0D,%d1                   | 2, 3: digits, then the line end
@@ -2299,7 +2416,7 @@ pc_num: cmpi.b  #0x0D,%d1                   | 2, 3: digits, then the line end
         bcs.s   pc_key
         add.l   %d2,%d0
         bcs.s   pc_key
-        move.l  %d0,TS_VAL
+        move.l  %d0,(TS_VAL).w
         move.b  #3,(%a0)
         rts
 pc_eol: subq.b  #2,%d0                      | no digits yet: not a command
@@ -2313,13 +2430,13 @@ pc_key: cmpi.b  #0x20,%d1
         rts
 pc_f:   cmpi.b  #0x46,%d1                   | F
         bne.s   gf_r
-        tst.b   STOPPED                     | stopped by an exception: only a
+        tst.b   (STOPPED).w                 | stopped by an exception: only a
         bne.s   gf_r                        | reboot
 go_full:                                    | full mode: the test running carries on,
-        tst.b   FULL                        | and the cycle goes on past the quick
+        tst.b   (FULL).w                    | and the cycle goes on past the quick
         bne.s   gf_r                        | tests; the status line shows /8
-        move.b  #1,FULL
-        move.l  #-1,SER_LAST
+        move.b  #1,(FULL).w
+        move.l  #-1,(SER_LAST).w
         bsr     show_status
 gf_r:   rts
 
@@ -2341,7 +2458,7 @@ ts_div: moveq   #0,%d2
 | ---- set the clock to the Unix time in TS_VAL, then show it and tell serial
 | (uses D0-D3; BUF2 is overwritten).  The years run 1970-2069 on the clock's
 | two digits, every fourth a leap year ----
-ts_set: tst.b   CLK_ST                      | the clock answers (and exists:
+ts_set: tst.b   (CLK_ST).w                  | the clock answers (and exists:
         beq.s   gf_r                        | without one, ck_all bus-errors)
         movem.l %d4-%d5/%a1-%a2,-(%sp)
         move.l  TS_VAL,%d0
@@ -2421,7 +2538,7 @@ poll_led:
         bsr     clk_upd
         bsr     clk_tick
         bsr     err_due
-        tst.b   FAILN                       | after an error the LEDs only show errors
+        tst.b   (FAILN).w                   | after an error the LEDs only show errors
         beq.s   pl_prog
         bsr     led_tick
         bra     poll_keys
@@ -2449,16 +2566,16 @@ led_tick:
         move.l  TM_PS,%d1
         cmp.l   %d0,%d1
         bhi.s   lt_show                     | phase not over yet
-        move.l  CLOCK,PH_START
-        addq.b  #1,FL_PH
-        cmpi.b  #4,FL_PH
+        move.l  (CLOCK).w,(PH_START).w
+        addq.b  #1,(FL_PH).w
+        cmpi.b  #4,(FL_PH).w
         bcs.s   lt_show
-        clr.b   FL_PH                       | next address
-        addq.b  #1,FL_IDX
+        clr.b   (FL_PH).w                   | next address
+        addq.b  #1,(FL_IDX).w
         move.b  FL_IDX,%d0
         cmp.b   FAILN,%d0
         bcs.s   lt_show
-        clr.b   FL_IDX
+        clr.b   (FL_IDX).w
 lt_show:
         moveq   #0,%d0
         move.b  FL_IDX,%d0
@@ -2481,14 +2598,14 @@ lt_set: bsr     led_set
 
 | ---- D0 = timer counts since the last call (1 per call without a timer) ----
 tm_delta:
-        cmpi.l  #NOTM_CALLS,TM_PS           | (a measured rate is a multiple
+        cmpi.l  #NOTM_CALLS,(TM_PS).w       | (a measured rate is a multiple
         bne.s   td_tm                       | of 32, never NOTM_CALLS)
         moveq   #1,%d0
         rts
 td_tm:  move.l  %d1,-(%sp)
         bsr.s   tm_read
         move.w  TM_LAST,%d1
-        move.w  %d0,TM_LAST
+        move.w  %d0,(TM_LAST).w
         sub.w   %d0,%d1                     | it counts down; mod 65536
         moveq   #0,%d0
         move.w  %d1,%d0
@@ -2507,13 +2624,13 @@ tm_read:
 clk_upd:
         move.l  %d0,-(%sp)
         bsr     tm_delta
-        add.l   %d0,CLOCK
+        add.l   %d0,(CLOCK).w
         move.l  (%sp)+,%d0
         rts
 
 do_reboot:                                  | restart through the reset vector, like power-on
         move.w  #0x2700,%sr
-        tst.l   SER_BASE                    | serial: start a fresh line
+        tst.l   (SER_BASE).w                | serial: start a fresh line
         beq.s   rb_scr
         moveq   #13,%d0
         bsr     ser_putc
@@ -2521,7 +2638,7 @@ do_reboot:                                  | restart through the reset vector, 
         bsr     ser_putc
 rb_scr: lea     s_rebt,%a0
         bsr     say_ser
-        tst.b   PRINT_FLAG                  | stopped inside the print routine:
+        tst.b   (PRINT_FLAG).w              | stopped inside the print routine:
         bne.s   rb_wt                       | don't re-enter it, serial only
         lea     BUF,%a1                     | screen: on the exception line
         bsr     cpystr
@@ -2559,16 +2676,16 @@ sl_e:   tst.b   (%a1)+
         subq.l  #1,%a1
         bsr     cut
         bsr     con_print
-        addq.b  #1,NEXTL
+        addq.b  #1,(NEXTL).w
 sl_ret: movem.l (%sp)+,%d0-%d1/%a1-%a2
         rts
 
 | print A0 to serial (with the time, if known) ----
 say_ser:
         movem.l %d0-%d2/%a0-%a1,-(%sp)
-        tst.l   SER_BASE
+        tst.l   (SER_BASE).w
         beq.s   sy_ret
-        tst.b   CLK_OK                      | "YYYY-MM-DD HH:MM:SS " first, if the
+        tst.b   (CLK_OK).w                  | "YYYY-MM-DD HH:MM:SS " first, if the
         beq.s   sy_lp                       | clock works
         lea     CLK_TM,%a1
         moveq   #18,%d1
@@ -2605,9 +2722,9 @@ stat_print:
 con_print:
         move.w  %sr,-(%sp)                  | our interrupt mask back afterwards,
         movem.l %d0-%d7/%a0-%a6,-(%sp)      | whatever the ROM leaves
-        move.b  #1,PRINT_FLAG
+        move.b  #1,(PRINT_FLAG).w
         jsr     SYS_PRINT
-        clr.b   PRINT_FLAG
+        clr.b   (PRINT_FLAG).w
         movem.l (%sp)+,%d0-%d7/%a0-%a6
         move.w  (%sp)+,%sr
         rts
@@ -2663,7 +2780,7 @@ hx_ok:  move.b  %d1,(%a1)+
         rts
 
 led_set:                                    | D1.b = logical value; no-op if LED unusable
-        tst.b   LED_OK
+        tst.b   (LED_OK).w
         beq.s   ls_ret
         move.l  %d1,-(%sp)
         LEDW    %d1
@@ -2672,15 +2789,15 @@ ls_ret: rts
 
 | ---- fault-safe reads: A0 = address -> D0 = 0 ok / 1 fault ----
 badaddr:                                    | byte; value in D1.b
-        move.l  %sp,PROBE_SP
+        move.l  %sp,(PROBE_SP).w
         move.b  (%a0),%d1
-        clr.l   PROBE_SP
+        clr.l   (PROBE_SP).w
         moveq   #0,%d0
         rts
 badwrite:                                   | byte D1.b -> (A0)
-        move.l  %sp,PROBE_SP
+        move.l  %sp,(PROBE_SP).w
         move.b  %d1,(%a0)
-        clr.l   PROBE_SP
+        clr.l   (PROBE_SP).w
         moveq   #0,%d0
         rts
 
@@ -2691,17 +2808,17 @@ badwrite:                                   | byte D1.b -> (A0)
 | timer and anything else is acknowledged and ignored
 exc_nmi:
         movem.l %d0-%d1/%a0,-(%sp)
-        tst.b   PAR_OK
+        tst.b   (PAR_OK).w
         beq.s   nm_kbd
         move.l  PROBE_SP,-(%sp)             | (it may come in the middle of a probe)
         lea     PAR_REG,%a0                 | parity error: the register reads
         bsr     badaddr                     | without a bus error
-        move.l  (%sp)+,PROBE_SP
+        move.l  (%sp)+,(PROBE_SP).w
         tst.l   %d0
         bne.s   nm_kbd
         clr.b   (%a0)                       | 0 clears it; 1 checks again
         move.b  #1,(%a0)
-        move.b  #1,ERR_DIRTY                | redraw (the map may change)
+        move.b  #1,(ERR_DIRTY).w            | redraw (the map may change)
         move.l  8(%sp),%d0                  | the A0 it interrupted: about where
         bsr     pb_mark                     | the test was reading
 nm_kbd: btst    #3,SYSFLAG                  | the keyboard too (the NMI is taken on
@@ -2733,14 +2850,14 @@ ser_isr:
         movea.l SER_BASE,%a0
         btst    #0,0x1B(%a0)                | LSR: data ready?
         bne.s   si_dat
-        addq.l  #1,SPURIOUS                 | someone else at this level: if it keeps
-        cmpi.l  #10000,SPURIOUS             | on, give up and poll instead
+        addq.l  #1,(SPURIOUS).w             | someone else at this level: if it keeps
+        cmpi.l  #10000,(SPURIOUS).w         | on, give up and poll instead
         bcs.s   si_ret
         clr.b   3(%a0)                      | card interrupts off
-        move.w  #0x2700,SR_RUN
+        move.w  #0x2700,(SR_RUN).w
         ori.w   #0x0700,16(%sp)             | return with interrupts masked
         bra.s   si_ret
-si_dat: clr.l   SPURIOUS                    | only a run of strays counts
+si_dat: clr.l   (SPURIOUS).w                | only a run of strays counts
 si_lp:  move.b  0x11(%a0),%d1
         moveq   #0,%d0
         move.b  RX_HEAD,%d0
@@ -2750,7 +2867,7 @@ si_lp:  move.b  0x11(%a0),%d1
         andi.b  #RXMASK,%d0
         cmp.b   RX_TAIL,%d0
         beq.s   si_nx                       | ring full: drop it
-        move.b  %d0,RX_HEAD
+        move.b  %d0,(RX_HEAD).w
 si_nx:  btst    #0,0x1B(%a0)
         bne.s   si_lp
 si_ret: movem.l (%sp)+,%d0-%d1/%a0-%a1
@@ -2772,8 +2889,8 @@ irq_oth:
         andi.w  #0x0700,%d1
         cmp.w   %d1,%d0
         bls.s   io_ret
-        andi.w  #0xF8FF,SR_RUN
-        or.w    %d0,SR_RUN
+        andi.w  #0xF8FF,(SR_RUN).w
+        or.w    %d0,(SR_RUN).w
 io_ret: movem.l (%sp)+,%d0-%d1
         rte
 
@@ -2791,18 +2908,18 @@ pb_mark:
         tst.b   (%a0)
         bne.s   pm_ret
         st      (%a0)
-        addq.b  #1,BB_DIRTY
+        addq.b  #1,(BB_DIRTY).w
 pm_ret: rts
 
 exc_bus:
         move.l  PROBE_SP,%d0
         beq.s   eb_real
         movea.l %d0,%sp                     | probe fault: unwind to probe's caller
-        clr.l   PROBE_SP
+        clr.l   (PROBE_SP).w
         moveq   #1,%d0
         rts
 eb_real:                                    | in the range a test is on: the RAM
-        tst.l   TEST_SP                     | didn't answer.  A memory error: count
+        tst.l   (TEST_SP).w                 | didn't answer.  A memory error: count
         beq.s   eb_stop                     | it, and go on with the next range
         move.l  10(%sp),%d0                 | (the rest of this pass is skipped)
         andi.w  #0xFFFC,%d0                 | the long (the second word may fail)
@@ -2839,9 +2956,9 @@ exc_common:
         moveq   #0,%d7                      | D7: 1 = fault address, -1 = no PC either
 exc_pc: move.l  2(%sp),%d5
 exc_msg:                                    | A0 = name, D5 = PC, D6 = address, D7 as above
-        st      STOPPED                     | from here F does nothing
+        st      (STOPPED).w                 | from here F does nothing
         movea.l %a0,%a3
-        tst.b   PRINT_FLAG                  | fault inside the print routine: don't recurse
+        tst.b   (PRINT_FLAG).w              | fault inside the print routine: don't recurse
         bne.s   ex_blink
         lea     BUF,%a1
         lea     s_exc,%a0
