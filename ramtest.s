@@ -91,7 +91,7 @@
 
 | ---- variables (inside the image, never tested; code must stay below VARS) ----
         .equ    VARS,        code_end       | right after the code
-        .equ    VARS_SIZE,   0x240+ELOG_N*12
+        .equ    VARS_SIZE,   0x248+ELOG_N*12
         .equ    PROBE_SP,    VARS+0x00      | long: SP to unwind to if a probe faults
         .equ    SEG_S,       VARS+0x04      | long: start of the range being tested
         .equ    SEG_E,       VARS+0x08      | long: its end
@@ -167,7 +167,10 @@
         .equ    STK_WARNED,  VARS+0x237     | byte: the stack warning went to serial
         .equ    RUN_CRC,     VARS+0x238     | long: CRC of boot_end..img_crc after start-up
         .equ    TEST_SP,     VARS+0x23C     | long: SP while a test runs (0 = none)
-        .equ    ELOG,        VARS+0x240     | ELOG_N x (address, expected, read): the latest
+        .equ    TS_VAL,      VARS+0x240     | long: serial "t NNNN": the number so far
+        .equ    TS_ST,       VARS+0x244     | byte: its state: 0 none, 1 after t, 2 after
+                                            | the space, 3 in the digits
+        .equ    ELOG,        VARS+0x248     | ELOG_N x (address, expected, read): the latest
                                             | errors, error n in entry (n-1) mod ELOG_N
 
         .macro  LEDW reg                    | logical value in \reg (1 = lit), destroys \reg
@@ -2253,23 +2256,65 @@ pk_nx:  move.b  (%a0),%d2                   | status
         bne.s   pk_nk
         tst.b   STOPPED                     | stopped by an exception: only a
         bne.s   pk_nk                       | reboot
-        bsr.s   go_full
+        bsr.w   go_full
 pk_nk:  dbra    %d3,pk_nx
 pk_done:
         movem.l (%sp)+,%d0-%d3/%a0-%a1
         rts
 
-pk_ch:                                      | D1.b = serial character
+| D1.b = serial character (uses D0, D2-D3, A0).  "t NNNN" and CR or LF sets
+| the clock to Unix time NNNN; a character that doesn't fit drops the command
+| and is taken as usual
+pk_ch:
         andi.b  #0x7F,%d1                   | drop a parity bit
+        lea     TS_ST,%a0
+        move.b  (%a0),%d0
+        clr.b   (%a0)
+        subq.b  #1,%d0
+        bcs.s   pc_key                      | 0: no command
+        bne.s   pc_num                      | 1: after the t, a space
         cmpi.b  #0x20,%d1
+        bne.s   pc_key
+        clr.l   TS_VAL
+        move.b  #2,(%a0)
+        rts
+pc_num: cmpi.b  #0x0D,%d1                   | 2, 3: digits, then the line end
+        beq.s   pc_eol
+        cmpi.b  #0x0A,%d1
+        beq.s   pc_eol
+        moveq   #0,%d2
+        move.b  %d1,%d2
+        subi.b  #0x30,%d2
+        cmpi.b  #9,%d2
+        bhi.s   pc_key
+        move.l  TS_VAL,%d0                  | TS_VAL * 10 + digit, unless it
+        add.l   %d0,%d0                     | overflows 32 bits
+        bcs.s   pc_key
+        move.l  %d0,%d3
+        add.l   %d0,%d0
+        bcs.s   pc_key
+        add.l   %d0,%d0
+        bcs.s   pc_key
+        add.l   %d3,%d0
+        bcs.s   pc_key
+        add.l   %d2,%d0
+        bcs.s   pc_key
+        move.l  %d0,TS_VAL
+        move.b  #3,(%a0)
+        rts
+pc_eol: subq.b  #2,%d0                      | no digits yet: not a command
+        beq.s   ts_set
+pc_key: cmpi.b  #0x20,%d1
         beq     do_reboot
-        andi.b  #0x5F,%d1                   | 'f' or 'F'
-        cmpi.b  #0x46,%d1
-        bne.s   pc_r
-        tst.b   STOPPED
-        beq.s   go_full
-pc_r:   rts
-
+        andi.b  #0x5F,%d1                   | upper case
+        cmpi.b  #0x54,%d1                   | T: a clock command may follow
+        bne.s   pc_f
+        move.b  #1,(%a0)
+        rts
+pc_f:   cmpi.b  #0x46,%d1                   | F
+        bne.s   gf_r
+        tst.b   STOPPED                     | stopped by an exception: only a
+        bne.s   gf_r                        | reboot
 go_full:                                    | full mode: the test running carries on,
         tst.b   FULL                        | and the cycle goes on past the quick
         bne.s   gf_r                        | tests; the status line shows /8
@@ -2277,6 +2322,99 @@ go_full:                                    | full mode: the test running carrie
         move.l  #-1,SER_LAST
         bsr     show_status
 gf_r:   rts
+
+
+
+| D0.l / D1.w -> D0.l quotient, D2.w remainder
+ts_div: moveq   #0,%d2
+        swap    %d0
+        move.w  %d0,%d2
+        divu.w  %d1,%d2                     | D2 = rem_hi : q_hi
+        move.w  %d2,%d0
+        swap    %d0                         | D0 = q_hi : low word
+        move.w  %d0,%d2
+        divu.w  %d1,%d2                     | D2 = rem : q_lo
+        move.w  %d2,%d0
+        swap    %d2
+        rts
+
+| ---- set the clock to the Unix time in TS_VAL, then show it and tell serial
+| (uses D0-D3; BUF2 is overwritten).  The years run 1970-2069 on the clock's
+| two digits, every fourth a leap year ----
+ts_set: tst.b   CLK_ST                      | the clock answers (and exists:
+        beq.s   gf_r                        | without one, ck_all bus-errors)
+        movem.l %d4-%d5/%a1-%a2,-(%sp)
+        move.l  TS_VAL,%d0
+        lea     BUF2,%a1                    | registers 0-12, seconds first
+        moveq   #60,%d1
+        bsr.s   ts_div
+        bsr.s   ts_2                        | seconds
+        bsr.s   ts_div
+        bsr.s   ts_2                        | minutes
+        moveq   #24,%d1
+        bsr.s   ts_div
+        bsr.s   ts_2                        | hours,
+        addq.b  #8,-1(%a1)                  | 24-hour
+        bra.s   ts_dw
+| D2.w (0-99) -> ones, tens at (A1)+
+ts_2:   andi.l  #0xFFFF,%d2
+        divu.w  #10,%d2
+        swap    %d2
+        move.b  %d2,(%a1)+
+        swap    %d2
+        move.b  %d2,(%a1)+
+        rts
+ts_dw:  move.l  %d0,%d2                     | days since 1970-01-01, a Thursday:
+        addq.l  #4,%d2                      | day of week, 0 = Sunday
+        divu.w  #7,%d2
+        swap    %d2
+        move.b  %d2,(%a1)+
+        move.w  #1970,%d3
+ts_yr:  move.w  #365,%d4
+        moveq   #3,%d5
+        and.w   %d3,%d5                     | D5 = year mod 4
+        bne.s   ts_y1
+        addq.w  #1,%d4
+ts_y1:  cmp.w   %d4,%d0
+        bcs.s   ts_ym
+        sub.w   %d4,%d0
+        addq.w  #1,%d3
+        bra.s   ts_yr
+ts_ym:  lea     ts_mon,%a2
+        moveq   #1,%d4                      | month
+ts_mo:  moveq   #0,%d2
+        move.b  (%a2)+,%d2
+        cmpi.b  #2,%d4
+        bne.s   ts_m1
+        tst.w   %d5
+        bne.s   ts_m1
+        addq.w  #1,%d2                      | February in a leap year
+ts_m1:  cmp.w   %d2,%d0
+        bcs.s   ts_md
+        sub.w   %d2,%d0
+        addq.w  #1,%d4
+        bra.s   ts_mo
+ts_md:  move.w  %d0,%d2
+        addq.w  #1,%d2
+        bsr.s   ts_2                        | day (leap-year bits 0)
+        move.w  %d4,%d2
+        bsr.s   ts_2                        | month
+        moveq   #0,%d2
+        move.w  %d3,%d2
+        divu.w  #100,%d2
+        swap    %d2
+        bsr.s   ts_2                        | year
+        lea     BUF2,%a2
+        lea     RTC_BASE,%a0
+        moveq   #-1,%d5                     | write
+        bsr     ck_all
+        bsr     clk_show
+        lea     s_clkset,%a0
+        bsr     say_ser
+        movem.l (%sp)+,%d4-%d5/%a1-%a2
+        rts
+
+ts_mon: .byte   31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
 
 | ---- show the address in A0 on the LEDs, then poll input (preserves regs) ----
 poll_led:
@@ -2745,6 +2883,7 @@ s_estk:   .asciz "stack overflow"
 s_clknc:  .asciz "No clock"
 s_clknr:  .asciz "Clock not responding"
 s_clkbad: .asciz "Clock not set (raw "
+s_clkset: .asciz "Clock set"
 s_at:     .asciz " at "
 s_cyc:    .asciz "Cycle "
 s_tst:    .asciz "  Test "
